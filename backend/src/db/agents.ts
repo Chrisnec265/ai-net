@@ -5,6 +5,7 @@ import type { ReputationBreakdown } from "../services/qualityScorer.types";
 import { createPool, type SqlitePool } from "./pool";
 import { decodeCursor, encodeCursor, type CursorPage } from "./cursor";
 import { createErrorRegistryStore, getErrorDb } from "./errorRegistry";
+import { poolSettings } from "./poolConfig";
 
 const MIGRATIONS_DIR = path.join(__dirname, "migrations", "agents");
 
@@ -16,12 +17,21 @@ export interface AgentRecord {
   stellarPublicKey: string;
   reputationScore: number;
   lastSeenAt: string;
-  status: 'online' | 'offline';
+  status: 'online' | 'offline' | 'deregistered';
   bondAmountXLM?: number;
   tasksCompleted?: number;
   tasksFailed?: number;
   lastActiveAt?: string;
   reputation?: ReputationBreakdown;
+  /** ISO timestamp set by an admin ban. Banned agents never receive tasks. */
+  bannedAt?: string | null;
+}
+
+export interface AgentReputationHistoryRecord {
+  taskId: string;
+  nodeId: string;
+  score: number;
+  timestamp: string;
 }
 
 export interface AgentCursorOptions {
@@ -33,6 +43,26 @@ export interface AgentCursorOptions {
   minReputation?: number;
   maxPriceXLM?: number;
   status?: string;
+}
+
+export interface AgentRegistrationDraft {
+  draftId: string;
+  agentId: string;
+  stellarPublicKey: string;
+  capabilities?: string[];
+  pricingXLM?: number;
+  endpoint?: string;
+  createdAt: string;
+  lastActivityAt: string;
+  expiresAt: string;
+}
+
+export interface AgentRegistrationDraftStore {
+  create(draft: AgentRegistrationDraft): void;
+  find(draftId: string, now?: string): AgentRegistrationDraft | undefined;
+  update(draft: AgentRegistrationDraft): void;
+  delete(draftId: string): void;
+  deleteExpired(now?: string): number;
 }
 
 let _agentPool: SqlitePool | null = null;
@@ -47,19 +77,38 @@ export function ensureAgentTable(db: Database.Database): void {
       stellarPublicKey TEXT NOT NULL,
       reputationScore  REAL NOT NULL DEFAULT 2.5,
       lastSeenAt       TEXT NOT NULL,
+      last_seen_at     INTEGER NOT NULL DEFAULT 0,
       status           TEXT NOT NULL DEFAULT 'online',
       bondAmountXLM    REAL NOT NULL DEFAULT 0,
       tasksCompleted   INTEGER NOT NULL DEFAULT 0,
       tasksFailed      INTEGER NOT NULL DEFAULT 0,
-      lastActiveAt     TEXT
+      lastActiveAt     TEXT,
+      bannedAt         TEXT
     )
   `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS reputation_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      agentId TEXT NOT NULL,
+      taskId TEXT NOT NULL,
+      nodeId TEXT NOT NULL,
+      score REAL NOT NULL,
+      timestamp TEXT NOT NULL,
+      FOREIGN KEY (agentId) REFERENCES agents(id) ON DELETE CASCADE
+    )
+  `);
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_reputation_history_agent_timestamp
+    ON reputation_history (agentId, timestamp)
+  `);
   const migrations = [
+    "ALTER TABLE agents ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE agents ADD COLUMN status TEXT NOT NULL DEFAULT 'offline'",
     "ALTER TABLE agents ADD COLUMN bondAmountXLM REAL NOT NULL DEFAULT 0",
     "ALTER TABLE agents ADD COLUMN tasksCompleted INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE agents ADD COLUMN tasksFailed INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE agents ADD COLUMN lastActiveAt TEXT",
+    "ALTER TABLE agents ADD COLUMN bannedAt TEXT",
   ];
   for (const sql of migrations) {
     try {
@@ -68,6 +117,68 @@ export function ensureAgentTable(db: Database.Database): void {
       // Ignored if column already exists
     }
   }
+  db.exec("UPDATE agents SET last_seen_at = CAST(strftime('%s', lastSeenAt) AS INTEGER) WHERE last_seen_at = 0");
+}
+
+export function createAgentRegistrationDraftStore(
+  db: Database.Database,
+): AgentRegistrationDraftStore {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS agent_registration_drafts (
+      draftId TEXT PRIMARY KEY,
+      agentId TEXT NOT NULL,
+      stellarPublicKey TEXT NOT NULL,
+      capabilities TEXT,
+      pricingXLM REAL,
+      endpoint TEXT,
+      createdAt TEXT NOT NULL,
+      lastActivityAt TEXT NOT NULL,
+      expiresAt TEXT NOT NULL
+    )
+  `);
+
+  const read = (row: any): AgentRegistrationDraft | undefined => row && ({
+    ...row,
+    capabilities: row.capabilities ? JSON.parse(row.capabilities) : undefined,
+  });
+
+  return {
+    create(draft): void {
+      db.prepare(`
+        INSERT INTO agent_registration_drafts
+          (draftId, agentId, stellarPublicKey, createdAt, lastActivityAt, expiresAt)
+        VALUES (@draftId, @agentId, @stellarPublicKey, @createdAt, @lastActivityAt, @expiresAt)
+      `).run(draft);
+    },
+
+    find(draftId, now = new Date().toISOString()): AgentRegistrationDraft | undefined {
+      db.prepare("DELETE FROM agent_registration_drafts WHERE expiresAt <= ?").run(now);
+      const row = db.prepare(
+        "SELECT * FROM agent_registration_drafts WHERE draftId = ?",
+      ).get(draftId);
+      return read(row);
+    },
+
+    update(draft): void {
+      db.prepare(`
+        UPDATE agent_registration_drafts
+        SET capabilities = @capabilities, pricingXLM = @pricingXLM,
+            endpoint = @endpoint, lastActivityAt = @lastActivityAt, expiresAt = @expiresAt
+        WHERE draftId = @draftId
+      `).run({
+        ...draft,
+        capabilities: draft.capabilities ? JSON.stringify(draft.capabilities) : null,
+      });
+    },
+
+    delete(draftId): void {
+      db.prepare("DELETE FROM agent_registration_drafts WHERE draftId = ?").run(draftId);
+    },
+
+    deleteExpired(now = new Date().toISOString()): number {
+      return db.prepare("DELETE FROM agent_registration_drafts WHERE expiresAt <= ?").run(now).changes;
+    },
+  };
 }
 
 /** Lazily open (or reopen) the pooled agent database. */
@@ -76,9 +187,7 @@ export function getAgentPool(dbPath?: string): SqlitePool {
     const filePath = dbPath ?? path.join(process.cwd(), "agents.db");
     _agentPool = createPool({
       filePath,
-      min: 1,
-      max: 4,
-      acquireTimeoutMs: 5_000,
+      ...poolSettings(),
       onCreate: (db) => {
         migrateToLatest(db, MIGRATIONS_DIR);
       },
@@ -101,9 +210,10 @@ export function currentAgentPool(): SqlitePool | null {
   return _agentPool && !_agentPool.closed ? _agentPool : null;
 }
 
-export function closeAgentDb(): void {
-  void _agentPool?.close();
+export async function closeAgentDb(): Promise<void> {
+  const closing = _agentPool?.close();
   _agentPool = null;
+  await closing;
 }
 
 export interface AgentDb {
@@ -116,13 +226,28 @@ export interface AgentDb {
    */
   listCursor(options?: AgentCursorOptions): CursorPage<AgentRecord>;
   delete(id: string): void;
-  updateReputation(id: string, delta: number): void;
+  updateReputation(
+    id: string,
+    delta: number,
+    event?: { taskId: string; nodeId: string; timestamp: string },
+  ): void;
+  listReputationHistory?(id: string, since: string): AgentReputationHistoryRecord[];
   updateReputationWithStats(id: string, delta: number, outcome?: 'success' | 'failure'): void;
   countByStellarKey(stellarPublicKey: string): number;
   markAllOffline(): void;
   updateLastSeen(agentId: string): void;
-  markStaleAgents(staleThresholdMinutes?: number): number;
+  /** IDs of agents banned by an administrator. */
+  listBannedAgentIds(): string[];
+  markStaleAgents(staleThresholdSeconds?: number): number;
   deleteOfflineAgents(offlineThresholdHours?: number): number;
+  /**
+   * Returns agents whose status is 'offline' and whose lastSeenAt is older
+   * than `thresholdMs` milliseconds ago.  Used by HeartbeatMonitor to find
+   * candidates for on-chain deregistration.
+   */
+  findStaleOfflineAgents(thresholdMs: number): AgentRecord[];
+  /** Transition a single agent to 'deregistered' status. */
+  markDeregistered(agentId: string): void;
   // Optional on-chain event handlers used by registry/sync.ts. Not every
   // AgentDb implementation mirrors contract state, so call sites use `?.`.
   remove?(id: string): void;
@@ -144,28 +269,32 @@ export function createAgentDb(db: Database.Database): AgentDb {
     upsert(agent: AgentRecord): void {
       const rep = agent.reputationScore !== undefined ? Math.max(0.0, Math.min(5.0, agent.reputationScore)) : 2.5;
       db.prepare(`
-        INSERT INTO agents (id, capabilities, pricingXLM, endpoint, stellarPublicKey, reputationScore, lastSeenAt, status, bondAmountXLM, tasksCompleted, tasksFailed, lastActiveAt)
-        VALUES (@id, @capabilities, @pricingXLM, @endpoint, @stellarPublicKey, @reputationScore, @lastSeenAt, @status, @bondAmountXLM, @tasksCompleted, @tasksFailed, @lastActiveAt)
+        INSERT INTO agents (id, capabilities, pricingXLM, endpoint, stellarPublicKey, reputationScore, lastSeenAt, last_seen_at, status, bondAmountXLM, tasksCompleted, tasksFailed, lastActiveAt, bannedAt)
+        VALUES (@id, @capabilities, @pricingXLM, @endpoint, @stellarPublicKey, @reputationScore, @lastSeenAt, @last_seen_at, @status, @bondAmountXLM, @tasksCompleted, @tasksFailed, @lastActiveAt, @bannedAt)
         ON CONFLICT(id) DO UPDATE SET
           capabilities = excluded.capabilities,
           pricingXLM = excluded.pricingXLM,
           endpoint = excluded.endpoint,
           stellarPublicKey = excluded.stellarPublicKey,
           lastSeenAt = excluded.lastSeenAt,
+          last_seen_at = excluded.last_seen_at,
           status = excluded.status,
           bondAmountXLM = excluded.bondAmountXLM,
           tasksCompleted = excluded.tasksCompleted,
           tasksFailed = excluded.tasksFailed,
-          lastActiveAt = excluded.lastActiveAt
+          lastActiveAt = excluded.lastActiveAt,
+          bannedAt = excluded.bannedAt
       `).run({
         ...agent,
         capabilities: JSON.stringify(agent.capabilities),
+        last_seen_at: Math.floor(Date.parse(agent.lastSeenAt) / 1000),
         status: agent.status ?? 'offline',
         reputationScore: rep,
         bondAmountXLM: agent.bondAmountXLM ?? 0,
         tasksCompleted: agent.tasksCompleted ?? 0,
         tasksFailed: agent.tasksFailed ?? 0,
         lastActiveAt: agent.lastActiveAt ?? agent.lastSeenAt ?? new Date().toISOString(),
+        bannedAt: agent.bannedAt ?? null,
       });
     },
 
@@ -181,6 +310,7 @@ export function createAgentDb(db: Database.Database): AgentDb {
         tasksCompleted: Number(row.tasksCompleted ?? 0),
         tasksFailed: Number(row.tasksFailed ?? 0),
         lastActiveAt: row.lastActiveAt ?? row.lastSeenAt,
+        bannedAt: row.bannedAt ?? null,
       };
     },
 
@@ -215,6 +345,7 @@ export function createAgentDb(db: Database.Database): AgentDb {
         tasksCompleted: Number(row.tasksCompleted ?? 0),
         tasksFailed: Number(row.tasksFailed ?? 0),
         lastActiveAt: row.lastActiveAt ?? row.lastSeenAt,
+        bannedAt: row.bannedAt ?? null,
       }));
     },
 
@@ -285,12 +416,37 @@ export function createAgentDb(db: Database.Database): AgentDb {
       db.prepare("DELETE FROM agents WHERE id = ?").run(id);
     },
 
-    updateReputation(id: string, delta: number): void {
-      db.prepare(`
-        UPDATE agents
-        SET reputationScore = MAX(0.0, MIN(5.0, reputationScore + ?))
-        WHERE id = ?
-      `).run(delta, id);
+    updateReputation(
+      id: string,
+      delta: number,
+      event?: { taskId: string; nodeId: string; timestamp: string },
+    ): void {
+      db.transaction(() => {
+        const result = db.prepare(`
+          UPDATE agents
+          SET reputationScore = MAX(0.0, MIN(5.0, reputationScore + ?))
+          WHERE id = ?
+        `).run(delta, id);
+        if (result.changes === 0 || !event) return;
+
+        const agent = db.prepare("SELECT reputationScore FROM agents WHERE id = ?").get(id) as
+          | { reputationScore: number }
+          | undefined;
+        if (!agent) return;
+        db.prepare(`
+          INSERT INTO reputation_history (agentId, taskId, nodeId, score, timestamp)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(id, event.taskId, event.nodeId, agent.reputationScore, event.timestamp);
+      })();
+    },
+
+    listReputationHistory(id: string, since: string): AgentReputationHistoryRecord[] {
+      return db.prepare(`
+        SELECT taskId, nodeId, score, timestamp
+        FROM reputation_history
+        WHERE agentId = ? AND timestamp >= ?
+        ORDER BY timestamp ASC, id ASC
+      `).all(id, since) as AgentReputationHistoryRecord[];
     },
 
     updateReputationWithStats(id: string, delta: number, outcome?: 'success' | 'failure'): void {
@@ -334,25 +490,37 @@ export function createAgentDb(db: Database.Database): AgentDb {
     },
 
     updateLastSeen(agentId: string): void {
-      // Store an ISO-8601 UTC timestamp (same format upsert uses). The raw
-      // SQLite `datetime('now')` output lacks a timezone designator and gets
-      // parsed as *local* time by JS `new Date()`, shifting timestamps by the
-      // machine's UTC offset.
+      const now = new Date();
       db.prepare(`
         UPDATE agents
         SET lastSeenAt = ?,
+            last_seen_at = ?,
             status = 'online'
         WHERE id = ?
-      `).run(new Date().toISOString(), agentId);
+      `).run(now.toISOString(), Math.floor(now.getTime() / 1000), agentId);
     },
 
-    markStaleAgents(staleThresholdMinutes: number = 5): number {
+    listBannedAgentIds(): string[] {
+      const rows = db
+        .prepare("SELECT id FROM agents WHERE bannedAt IS NOT NULL")
+        .all() as Array<{ id: string }>;
+      return rows.map((row) => row.id);
+    },
+
+    markStaleAgents(staleThresholdSeconds: number = 90): number {
+      // Staleness can be recorded in either representation: the epoch column
+      // (last_seen_at, written by upsert) or the ISO timestamp (lastSeenAt).
+      // Check both so raw-SQL fixtures that backdate only one of them are
+      // still detected. datetime() normalises ISO-8601 ("T"/"Z") for comparison.
       const result = db.prepare(`
         UPDATE agents
         SET status = 'offline'
         WHERE status = 'online'
-          AND datetime(lastSeenAt, '+' || ? || ' minutes') < datetime('now')
-      `).run(staleThresholdMinutes);
+          AND (
+            (last_seen_at > 0 AND last_seen_at < ?)
+            OR datetime(lastSeenAt) < datetime('now', '-' || ? || ' seconds')
+          )
+      `).run(Math.floor(Date.now() / 1000) - staleThresholdSeconds, staleThresholdSeconds);
       return result.changes;
     },
 
@@ -363,6 +531,38 @@ export function createAgentDb(db: Database.Database): AgentDb {
           AND datetime(lastSeenAt, '+' || ? || ' hours') < datetime('now')
       `).run(offlineThresholdHours);
       return result.changes;
+    },
+
+    findStaleOfflineAgents(thresholdMs: number): AgentRecord[] {
+      const thresholdSeconds = Math.floor(thresholdMs / 1000);
+      const rows = db.prepare(`
+        SELECT * FROM agents
+        WHERE status = 'offline'
+          AND (
+            (last_seen_at > 0 AND last_seen_at < ?)
+            OR datetime(lastSeenAt) < datetime('now', '-' || ? || ' seconds')
+          )
+      `).all(
+        Math.floor(Date.now() / 1000) - thresholdSeconds,
+        thresholdSeconds,
+      ) as any[];
+      return rows.map((row) => ({
+        ...row,
+        capabilities: JSON.parse(row.capabilities),
+        status: row.status ?? 'offline',
+        reputationScore: Number(row.reputationScore ?? 2.5),
+        bondAmountXLM: Number(row.bondAmountXLM ?? 0),
+        tasksCompleted: Number(row.tasksCompleted ?? 0),
+        tasksFailed: Number(row.tasksFailed ?? 0),
+        lastActiveAt: row.lastActiveAt ?? row.lastSeenAt,
+        bannedAt: row.bannedAt ?? null,
+      }));
+    },
+
+    markDeregistered(agentId: string): void {
+      db.prepare(`
+        UPDATE agents SET status = 'deregistered' WHERE id = ?
+      `).run(agentId);
     },
 
     upsertError(error: {

@@ -1,151 +1,53 @@
-/* — Toast container: stacking (top-right), pointer-events, responsive — */
+/* ─── Toast container ────────────────────────────────────────────────────────
+   Fixed top-right, 16 px from edges, stacks vertically with 8 px gap.
+   Max 3 toasts shown at once (enforced in ToastContainer).
+────────────────────────────────────────────────────────────────────────────── */
+
 .toast-container {
   position: fixed;
-  bottom: 24px;
-  right: 24px;
+  top: 16px;
+  right: 16px;
   z-index: 10000;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
   max-width: 400px;
-  /* The stack itself must not swallow clicks on the page behind it; each
-     toast re-enables pointer events for its own box. */
+  /* Container itself is click-through; each toast re-enables pointer events */
   pointer-events: none;
 }
 
-/* — Toast shell: smooth enter/exit via framer-motion, fallback keyframes — */
+/* ─── Toast shell ─────────────────────────────────────────────────────────── */
+
 .toast {
   position: relative;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
+  gap: 10px;
   min-width: 280px;
-  max-width: 360px;
-  padding: 14px 16px;
-  border-radius: var(--radius-xl);
-  box-shadow: var(--shadow-md);
+  max-width: 400px;
+  padding: 12px 14px;
+  border-radius: var(--radius-xl, 12px);
+  box-shadow: var(--shadow-md, 0 8px 32px rgba(0, 0, 0, 0.18));
   border: 1px solid transparent;
-  background: rgba(15, 23, 42, 0.96);
-  color: #f8fafc;
   font-size: 14px;
   line-height: 1.5;
   pointer-events: auto;
-  overflow: hidden;
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
-  /* fallback for no-motion environment */
-  animation: toast-slide-in 0.22s ease-out;
+  /* Slide in from right */
+  animation: toast-slide-in 0.2s ease-out both;
 }
 
-/* variants */
-.toast--success {
-  background: var(--status-success-surface-muted);
-  border-color: var(--status-success-border);
-  color: var(--status-success-text);
-}
-.toast--error {
-  background: var(--status-danger-surface);
-  border-color: var(--status-danger-border-strong);
-  color: var(--status-danger-text);
-}
-.toast-success .toast-icon { color: #16a34a; }
-.toast-success .toast-action-btn { background: #dcfce7; color: #166534; }
-.toast-success .toast-action-btn:hover { background: #bbf7d0; }
+/* ─── Slide-out on dismiss ─────────────────────────────────────────────────── */
 
-.toast--warning {
-  background: var(--status-warning-surface);
-  border-color: var(--status-warning-border-strong);
-  color: var(--status-warning-text);
-}
-.toast--info {
-  background: var(--info-surface);
-  border-color: var(--info-border);
-  color: var(--accent-info);
-}
-.toast-error .toast-icon { color: #dc2626; }
-.toast-error .toast-action-btn { background: #fee2e2; color: #991b1b; }
-.toast-error .toast-action-btn:hover { background: #fecaca; }
-
-/* legacy class support for old ToastContext inline */
-.toast-success,
-.toast-error,
-.toast-warning,
-.toast-info {
-  composes: toast;
-}
-.toast-warning .toast-icon { color: #d97706; }
-.toast-warning .toast-action-btn { background: #fef3c7; color: #92400e; }
-.toast-warning .toast-action-btn:hover { background: #fde68a; }
-
-.toast__dismiss {
-  flex-shrink: 0;
-  appearance: none;
-  flex-shrink: 0;
-  border: none;
-  background: transparent;
-  color: inherit;
-  font-size: 1.3rem;
-  line-height: 1;
-  padding: 0 2px;
-  cursor: pointer;
-  opacity: 0.7;
-  transition: opacity 0.15s;
-}
-
-.toast__dismiss:hover {
-  opacity: 1;
-}
-
-.toast button:active {
-  opacity: 0.5;
-  transform: scale(0.92);
-}
-
-.toast-success {
-  background: #f0fdf4;
-  border: 1px solid #86efac;
-  color: #166534;
-}
-
-.toast-success button {
-  color: #166534;
-}
-
-.toast-error {
-  background: #fef2f2;
-  border: 1px solid #fca5a5;
-  color: #991b1b;
-}
-
-.toast-error button {
-  color: #991b1b;
-}
-
-.toast-warning {
-  background: #fffbeb;
-  border: 1px solid #fcd34d;
-  color: #92400e;
-}
-
-.toast-warning button {
-  color: #92400e;
-}
-
-.toast-info {
-  background: #eff6ff;
-  border: 1px solid #93c5fd;
-  color: #1e40af;
-}
-
-.toast-info button {
-  color: #1e40af;
+.toast--exit {
+  animation: toast-slide-out 0.2s ease-in both;
 }
 
 @keyframes toast-slide-in {
   from {
     opacity: 0;
-    transform: translateX(12px) scale(0.98);
+    transform: translateX(24px) scale(0.97);
   }
   to {
     opacity: 1;
@@ -153,38 +55,149 @@
   }
 }
 
-/* responsive: dock bottom on small screens, allow full width */
+@keyframes toast-slide-out {
+  from {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+    max-height: 100px;
+    margin-bottom: 0;
+  }
+  to {
+    opacity: 0;
+    transform: translateX(24px) scale(0.97);
+    max-height: 0;
+    margin-bottom: -8px;
+    padding-top: 0;
+    padding-bottom: 0;
+  }
+}
+
+/* ─── Variants ───────────────────────────────────────────────────────────────  */
+
+.toast--success {
+  background: var(--status-success-surface-muted, rgba(16, 185, 129, 0.12));
+  border-color: var(--status-success-border, rgba(16, 185, 129, 0.3));
+  color: var(--status-success-text, #a7f3d0);
+}
+
+.toast--error {
+  background: var(--status-danger-surface, rgba(239, 68, 68, 0.12));
+  border-color: var(--status-danger-border-strong, rgba(239, 68, 68, 0.4));
+  color: var(--status-danger-text, #fca5a5);
+}
+
+.toast--warning {
+  background: var(--status-warning-surface, rgba(245, 158, 11, 0.15));
+  border-color: var(--status-warning-border-strong, rgba(245, 158, 11, 0.4));
+  color: var(--status-warning-text, #fde68a);
+}
+
+.toast--info {
+  background: var(--info-surface, rgba(56, 189, 248, 0.15));
+  border-color: var(--info-border, rgba(56, 189, 248, 0.3));
+  color: var(--accent-info, #38bdf8);
+}
+
+/* ─── Icon ───────────────────────────────────────────────────────────────────  */
+
+.toast__icon {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  opacity: 0.9;
+}
+
+/* ─── Body (message + count) ─────────────────────────────────────────────────  */
+
+.toast__body {
+  flex: 1;
+  min-width: 0;
+}
+
+.toast__message {
+  display: block;
+  word-break: break-word;
+}
+
+.toast__count {
+  font-weight: 700;
+  opacity: 0.8;
+  font-size: 0.85em;
+}
+
+/* ─── Action button ──────────────────────────────────────────────────────────  */
+
+.toast__action {
+  flex-shrink: 0;
+  appearance: none;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  opacity: 0.85;
+  transition: opacity 0.15s, background 0.15s;
+  pointer-events: auto;
+}
+
+.toast__action:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+/* ─── Dismiss button ─────────────────────────────────────────────────────────  */
+
+.toast__dismiss {
+  flex-shrink: 0;
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 1.2rem;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+  opacity: 0.6;
+  transition: opacity 0.15s;
+  pointer-events: auto;
+}
+
+.toast__dismiss:hover {
+  opacity: 1;
+}
+
+.toast__dismiss:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* ─── Mobile ─────────────────────────────────────────────────────────────────  */
+
 @media (max-width: 480px) {
   .toast-container {
-    left: var(--space-3);
-    right: var(--space-3);
+    top: 8px;
+    left: 8px;
+    right: 8px;
     max-width: none;
-    align-items: center;
-  }
-  .toast {
-    width: 100%;
+    align-items: stretch;
   }
 
   .toast {
     min-width: 0;
-    max-width: none;
-    width: auto;
-  }
-  .toast {
-    min-width: 0;
     width: 100%;
+    max-width: none;
   }
 }
 
-/* legacy button support */
-.toast button {
-  flex-shrink: 0;
-  background: none;
-  border: none;
-  cursor: pointer;
-  padding: 0 2px;
-  line-height: 1;
-  opacity: 0.85;
-  transition: opacity 0.15s;
+/* ─── Reduced motion ─────────────────────────────────────────────────────────  */
+
+@media (prefers-reduced-motion: reduce) {
+  .toast,
+  .toast--exit {
+    animation: none;
+  }
 }
-.toast button:hover { opacity: 1; }

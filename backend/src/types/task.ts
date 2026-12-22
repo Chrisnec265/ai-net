@@ -10,13 +10,14 @@ import type { QualityScore } from "../services/qualityScorer.types";
 export type TaskStatus = "queued" | "running" | "completed" | "cancelled" | "failed";
 
 /** Node-level statuses used by the coordinator during DAG execution. */
-export type NodeStatus = "pending" | "running" | "completed" | "failed";
+export type NodeStatus = "pending" | "running" | "completed" | "failed" | "interrupted";
 
 export interface DAGNode {
   nodeId: string;
   type: string;
   dependencies: string[];
   status: NodeStatus;
+  interruptedAt?: string;
   result?: any;
   error?: string;
   prompt?: string;
@@ -52,7 +53,8 @@ export type DAGEventType =
   | "task_failed"
   | "AgentFailedOver"
   | "AgentRecovered"
-  | "AgentMarkedOffline";
+  | "AgentMarkedOffline"
+  | "AgentDeregistered";
 
 export interface DAGEvent {
   type: DAGEventType;

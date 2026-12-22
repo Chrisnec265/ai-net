@@ -12,8 +12,8 @@ interface DemoStep {
 }
 
 const demoSteps: DemoStep[] = [
-  { key: 'research', icon: <Search size={16} className="text-[#60A5FA]" /> },
-  { key: 'risk', icon: <ShieldAlert size={16} className="text-[#FBBF24]" /> },
+  { key: 'research', icon: <Search size={16} style={{ color: 'var(--agent-research)' }} /> },
+  { key: 'risk', icon: <ShieldAlert size={16} style={{ color: 'var(--agent-risk)' }} /> },
   { key: 'report', icon: <FileText size={16} className="text-accent-purple" /> },
 ]
 
@@ -58,7 +58,7 @@ const LiveDemoSection: React.FC = () => {
         <h2 className="text-[11px] font-bold text-text-secondary uppercase tracking-[0.2em] mb-2">
           {t('landing.demo.title')}
         </h2>
-        <p className="text-sm text-text-secondary/60 max-w-[440px] mx-auto">
+        <p className="text-sm text-text-secondary max-w-[440px] mx-auto">
           {t('landing.demo.subtitle')}
         </p>
       </motion.div>

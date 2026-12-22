@@ -1,3 +1,5 @@
+import { CostEstimator, budgetOverage } from "../../coordinator/costEstimator";
+import type { AgentRegistry } from "../../types/agent";
 import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { nanoid } from "nanoid";
@@ -9,7 +11,10 @@ import { createTask, getTask } from "../../coordinator/taskStore";
 import { createLogger } from "../../utils/logger";
 import { validate } from "../middleware/validate";
 import { rateLimitMiddleware } from "../middleware/rateLimit";
-import { ValidationError, NotFoundError, AppError, RateLimitError } from "../../errors";
+import { ValidationError, NotFoundError, AppError, RateLimitError, ForbiddenError, ConflictError } from "../../errors";
+import { idempotencyMiddleware } from "../middleware/idempotency";
+import { getConfig } from "../../config";
+import { getOrGenerateReceiptJson, getOrGenerateReceiptPdf } from "../../services/receiptService";
 
 import { getGlobalJobQueue, type JobQueue, type JobPriority } from "../../queue";
 
@@ -48,7 +53,8 @@ import { createTaskSchema, listTasksQuerySchema } from "../../schemas/task";
 export function createTasksRouter(
   dispatch: DispatchFn,
   releasePayment: PaymentReleaseFn,
-  queue?: JobQueue
+  queue?: JobQueue,
+  registry?: AgentRegistry
 ): Router {
   const tasksRouter = Router();
   const jobQueue = queue ?? getGlobalJobQueue();
@@ -62,6 +68,14 @@ export function createTasksRouter(
    *     tags: [Tasks]
    *     security:
    *       - WalletAuth: []
+  *     parameters:
+  *       - in: header
+  *         name: Idempotency-Key
+  *         required: false
+  *         schema:
+  *           type: string
+  *           format: uuid
+  *         description: UUID v4 key scoped to the wallet. Repeated requests replay the original response for 24 hours.
    *     requestBody:
    *       required: true
    *       content:
@@ -129,7 +143,7 @@ export function createTasksRouter(
    *               $ref: '#/components/schemas/InternalServerError'
    */
   // POST /api/tasks — idempotent, rate-limited, then Zod-validated
-  tasksRouter.post("/", idempotencyMiddleware, rateLimitMiddleware, validate(createTaskSchema), (req: Request, res: Response, next: NextFunction): void => {
+  tasksRouter.post("/", idempotencyMiddleware, rateLimitMiddleware, validate(createTaskSchema), async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const { prompt, priority } = req.body as z.infer<typeof createTaskSchema>;
       // Body first, then the header (both spellings accepted), then "anonymous".
@@ -156,6 +170,19 @@ export function createTasksRouter(
 
       const taskId = `task_${nanoid(12)}`;
       const dag = decompose(taskId, prompt);
+      const { maxBudgetXLM } = req.body as z.infer<typeof createTaskSchema>;
+      if (registry) {
+        const estimate = await new CostEstimator().estimate(dag, registry);
+        if ("error" in estimate) {
+          res.status(422).json(estimate);
+          return;
+        }
+        const overage = budgetOverage(estimate.totalXLM, maxBudgetXLM);
+        if (overage.budgetExceeded) {
+          res.status(422).json({ ...estimate, ...overage });
+          return;
+        }
+      }
       const now = new Date().toISOString();
       const task: Task = {
         id: taskId,
@@ -170,11 +197,12 @@ export function createTasksRouter(
       createTask(task);
 
       // Enqueue task into persistent background job queue
+      const noCache = req.headers['x-cache-control'] === 'no-cache';
       jobQueue.enqueue({
         taskId: task.id,
         type: "execute_task",
         priority: (priority as JobPriority) ?? "normal",
-        payload: { taskId: task.id },
+        payload: { taskId: task.id, noCache },
       });
 
       res.status(201).json({ taskId: task.id, dagPreview: dag, status: "queued" });
@@ -367,6 +395,77 @@ export function createTasksRouter(
 
   /**
    * @openapi
+   * /api/tasks/{id}/receipt:
+   *   get:
+   *     summary: Get payment receipt for a completed task
+   *     description: Generates and returns a payment receipt for the task in JSON or PDF format.
+   *     tags: [Tasks]
+   *     security:
+   *       - WalletAuth: []
+   *     parameters:
+   *       - in: path
+   *         name: id
+   *         required: true
+   *         schema: { type: string }
+   *       - in: header
+   *         name: Accept
+   *         required: false
+   *         schema:
+   *           type: string
+   *           enum: [application/json, application/pdf]
+   *     responses:
+   *       200:
+   *         description: Payment receipt in JSON or PDF format
+   *         content:
+   *           application/json:
+   *             schema:
+   *               $ref: '#/components/schemas/TaskReceipt'
+   *           application/pdf:
+   *             schema:
+   *               type: string
+   *               format: binary
+   *       403:
+   *         description: Access denied (only requester can access)
+   *       404:
+   *         description: Task not found
+   */
+  // GET /api/tasks/:id/receipt
+  tasksRouter.get("/:id/receipt", async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const correlationId = res.locals.correlationId as string | undefined;
+      const db = createTaskDb(getTaskDb());
+      const task = db.findById(req.params.id);
+      if (!task) {
+        throw new NotFoundError("Task", req.params.id, undefined, correlationId);
+      }
+      const requesterKey = req.user?.sub ?? (req.headers["walletpublickey"] as string);
+      if (!requesterKey || requesterKey !== task.walletPublicKey) {
+        throw new ForbiddenError("Access denied", undefined, correlationId);
+      }
+
+      const acceptHeader = req.headers["accept"] || "";
+      const isPdf = typeof acceptHeader === "string" && acceptHeader.includes("application/pdf");
+
+      if (isPdf) {
+        const pdf = await getOrGenerateReceiptPdf(task.id, { taskDb: db });
+        res.setHeader("Content-Type", "application/pdf");
+        res.setHeader("Content-Disposition", `inline; filename="receipt-${task.id}.pdf"`);
+        res.setHeader("Cache-Control", "private, max-age=86400");
+        res.send(pdf);
+        return;
+      }
+
+      const receipt = await getOrGenerateReceiptJson(task.id, { taskDb: db });
+      res.setHeader("Content-Type", "application/json");
+      res.setHeader("Cache-Control", "private, max-age=86400");
+      res.json(receipt);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  /**
+   * @openapi
    * /api/tasks/{id}:
    *   delete:
    *     summary: Cancel a queued task
@@ -442,4 +541,22 @@ export function createTasksRouter(
   });
 
   return tasksRouter;
+}
+/** Quote the same server-generated DAG used for task submission. */
+export function createTaskEstimateRouter(registry: AgentRegistry): Router {
+  const router = Router();
+  const estimator = new CostEstimator();
+  router.post("/estimate", rateLimitMiddleware, validate(createTaskSchema), async (req, res, next) => {
+    try {
+      const { prompt, maxBudgetXLM } = req.body as z.infer<typeof createTaskSchema>;
+      const estimate = await estimator.estimate(decompose("estimate", prompt), registry);
+      res.json("error" in estimate ? estimate : {
+        ...estimate,
+        ...budgetOverage(estimate.totalXLM, maxBudgetXLM),
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+  return router;
 }

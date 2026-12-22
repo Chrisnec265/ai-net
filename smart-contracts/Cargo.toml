@@ -7,7 +7,13 @@ members = [
     "contracts/agent_governance",
     "contracts/upgrade-manager",
     "contracts/task_store",
+    "contracts/payment_escrow",
+    "contracts/multisig_governance",
+    "contracts/dispute_resolution",
     "contracts/platform_config",
+    "contracts/agent_marketplace",
+    "contracts/capability_staking",
+    "contracts/reputation",
 ]
 resolver = "2"
 

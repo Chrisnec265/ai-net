@@ -2187,3 +2187,403 @@ fn error_mapper_propagation_consistency() {
     assert!(common.is_some());
     assert_eq!(common.unwrap(), CommonExitCode::AlreadyExists);
 }
+
+// ─── Capability Versioning & SemVer Pinning Tests (issue #660) ───────────────
+
+#[test]
+fn test_register_and_exact_version_query() {
+    let (env, client) = setup();
+    let owner = Address::generate(&env);
+    let agent_id = Symbol::new(&env, "agent_1");
+    let capability = Symbol::new(&env, "research");
+
+    client.register_agent(&make_record(&env, "agent_1", "research", owner.clone()));
+
+    // Register version 2.1.0
+    let ver_210 = String::from_str(&env, "2.1.0");
+    client.register_capability_version(&agent_id, &capability, &ver_210);
+
+    // Exact query matching 2.1.0
+    let range_exact = VersionRange::Exact(String::from_str(&env, "2.1.0"));
+    let matched = client.get_agents_by_capability_version(&capability, &range_exact);
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched.get(0).unwrap(), agent_id);
+
+    // Exact query for 2.1.1 should return empty
+    let range_mismatch = VersionRange::Exact(String::from_str(&env, "2.1.1"));
+    let empty = client.get_agents_by_capability_version(&capability, &range_mismatch);
+    assert_eq!(empty.len(), 0);
+}
+
+#[test]
+fn test_compatible_caret_version_range() {
+    let (env, client) = setup();
+    let owner1 = Address::generate(&env);
+    let owner2 = Address::generate(&env);
+    let owner3 = Address::generate(&env);
+    let owner4 = Address::generate(&env);
+
+    client.register_agent(&make_record(&env, "a1", "coding", owner1));
+    client.register_agent(&make_record(&env, "a2", "coding", owner2));
+    client.register_agent(&make_record(&env, "a3", "coding", owner3));
+    client.register_agent(&make_record(&env, "a4", "coding", owner4));
+
+    let capability = Symbol::new(&env, "coding");
+
+    client.register_capability_version(&Symbol::new(&env, "a1"), &capability, &String::from_str(&env, "1.0.0"));
+    client.register_capability_version(&Symbol::new(&env, "a2"), &capability, &String::from_str(&env, "1.2.3"));
+    client.register_capability_version(&Symbol::new(&env, "a3"), &capability, &String::from_str(&env, "1.9.9"));
+    client.register_capability_version(&Symbol::new(&env, "a4"), &capability, &String::from_str(&env, "2.0.0"));
+
+    // Compatible("1.0.0") matches 1.0.0, 1.2.3, 1.9.9 but not 2.0.0
+    let range_compat = VersionRange::Compatible(String::from_str(&env, "1.0.0"));
+    let matched = client.get_agents_by_capability_version(&capability, &range_compat);
+    assert_eq!(matched.len(), 3);
+    assert!(matched.contains(Symbol::new(&env, "a1")));
+    assert!(matched.contains(Symbol::new(&env, "a2")));
+    assert!(matched.contains(Symbol::new(&env, "a3")));
+    assert!(!matched.contains(Symbol::new(&env, "a4")));
+}
+
+#[test]
+fn test_patch_only_tilde_version_range() {
+    let (env, client) = setup();
+    let owner1 = Address::generate(&env);
+    let owner2 = Address::generate(&env);
+    let owner3 = Address::generate(&env);
+
+    client.register_agent(&make_record(&env, "a1", "design", owner1));
+    client.register_agent(&make_record(&env, "a2", "design", owner2));
+    client.register_agent(&make_record(&env, "a3", "design", owner3));
+
+    let capability = Symbol::new(&env, "design");
+
+    client.register_capability_version(&Symbol::new(&env, "a1"), &capability, &String::from_str(&env, "1.2.0"));
+    client.register_capability_version(&Symbol::new(&env, "a2"), &capability, &String::from_str(&env, "1.2.9"));
+    client.register_capability_version(&Symbol::new(&env, "a3"), &capability, &String::from_str(&env, "1.3.0"));
+
+    // PatchOnly("1.2.0") matches 1.2.0, 1.2.9 but not 1.3.0
+    let range_patch = VersionRange::PatchOnly(String::from_str(&env, "1.2.0"));
+    let matched = client.get_agents_by_capability_version(&capability, &range_patch);
+    assert_eq!(matched.len(), 2);
+    assert!(matched.contains(Symbol::new(&env, "a1")));
+    assert!(matched.contains(Symbol::new(&env, "a2")));
+    assert!(!matched.contains(Symbol::new(&env, "a3")));
+}
+
+#[test]
+fn test_deprecation_lifecycle() {
+    let (env, client) = setup();
+    let owner = Address::generate(&env);
+    let agent_id = Symbol::new(&env, "dep_agent");
+    let capability = Symbol::new(&env, "audit");
+
+    client.register_agent(&make_record(&env, "dep_agent", "audit", owner.clone()));
+
+    let ver_100 = String::from_str(&env, "1.0.0");
+    client.register_capability_version(&agent_id, &capability, &ver_100);
+
+    // Initial check: active
+    let range = VersionRange::Exact(String::from_str(&env, "1.0.0"));
+    let matched_before = client.get_agents_by_capability_version(&capability, &range);
+    assert_eq!(matched_before.len(), 1);
+
+    // Deprecate version
+    client.deprecate_capability_version(&agent_id, &capability, &ver_100);
+
+    // Excluded from default queries
+    let matched_after = client.get_agents_by_capability_version(&capability, &range);
+    assert_eq!(matched_after.len(), 0);
+
+    // Still accessible via get_capability_versions with timestamp
+    let versions = client.get_capability_versions(&capability);
+    assert_eq!(versions.len(), 1);
+    let cap = versions.get(0).unwrap();
+    assert_eq!(cap.capability, capability);
+    assert_eq!(cap.version, ver_100);
+    assert!(cap.deprecated_at.is_some());
+    assert_eq!(cap.deprecated_at.unwrap(), env.ledger().timestamp());
+}
+
+#[test]
+fn test_non_semver_rejected() {
+    let (env, client) = setup();
+    let owner = Address::generate(&env);
+    let agent_id = Symbol::new(&env, "test_agent");
+    let capability = Symbol::new(&env, "research");
+
+    client.register_agent(&make_record(&env, "test_agent", "research", owner.clone()));
+
+    // "latest" rejected
+    let res1 = client.try_register_capability_version(
+        &agent_id,
+        &capability,
+        &String::from_str(&env, "latest"),
+    );
+    assert_eq!(res1, Err(Ok(Error::InvalidSemVer)));
+
+    // "v1" rejected
+    let res2 = client.try_register_capability_version(
+        &agent_id,
+        &capability,
+        &String::from_str(&env, "v1"),
+    );
+    assert_eq!(res2, Err(Ok(Error::InvalidSemVer)));
+
+    // "1.0" rejected (missing patch)
+    let res3 = client.try_register_capability_version(
+        &agent_id,
+        &capability,
+        &String::from_str(&env, "1.0"),
+    );
+    assert_eq!(res3, Err(Ok(Error::InvalidSemVer)));
+
+    // "01.0.0" rejected (leading zero)
+    let res4 = client.try_register_capability_version(
+        &agent_id,
+        &capability,
+        &String::from_str(&env, "01.0.0"),
+    );
+    assert_eq!(res4, Err(Ok(Error::InvalidSemVer)));
+}
+
+#[test]
+fn test_get_capability_versions_multiple_agents() {
+    let (env, client) = setup();
+    let owner1 = Address::generate(&env);
+    let owner2 = Address::generate(&env);
+
+    client.register_agent(&make_record(&env, "a1", "risk", owner1));
+    client.register_agent(&make_record(&env, "a2", "risk", owner2));
+
+    let capability = Symbol::new(&env, "risk");
+
+    client.register_capability_version(&Symbol::new(&env, "a1"), &capability, &String::from_str(&env, "1.0.0"));
+    client.register_capability_version(&Symbol::new(&env, "a2"), &capability, &String::from_str(&env, "2.0.0"));
+
+    let versions = client.get_capability_versions(&capability);
+    assert_eq!(versions.len(), 2);
+
+    let v1 = versions.get(0).unwrap();
+    assert_eq!(v1.version, String::from_str(&env, "1.0.0"));
+    assert_eq!(v1.deprecated_at, None);
+
+    let v2 = versions.get(1).unwrap();
+    assert_eq!(v2.version, String::from_str(&env, "2.0.0"));
+    assert_eq!(v2.deprecated_at, None);
+}
+
+// ── batch_register tests ──────────────────────────────────────────────────
+
+use crate::events::BatchRegisteredEvent;
+
+/// Builds a batch of `count` valid, uniquely-owned agent records.
+fn make_batch(env: &Env, count: u32, prefix: &str, capability: &str) -> Vec<AgentRecord> {
+    let mut agents = Vec::new(env);
+    for i in 0..count {
+        let owner = Address::generate(env);
+        let id = format!("{}_{}", prefix, i);
+        agents.push_back(make_record(env, &id, capability, owner));
+    }
+    agents
+}
+
+#[test]
+fn batch_register_full_success_batch_of_20() {
+    let (env, client) = setup();
+    let agents = make_batch(&env, 20, "batch", "research");
+
+    let results = client.batch_register(&agents).unwrap();
+
+    assert_eq!(results.len(), 20);
+    for i in 0..results.len() {
+        match results.get(i).unwrap() {
+            BatchResult::Ok(id) => {
+                let expected = Symbol::new(&env, &format!("batch_{}", i));
+                assert_eq!(id, expected);
+            }
+            BatchResult::Err(code) => panic!("entry {i} unexpectedly failed with code {code}"),
+        }
+    }
+
+    // All 20 agents appear in registry storage.
+    for i in 0..20u32 {
+        let agent_key = DataKey::Agent(Symbol::new(&env, &format!("batch_{}", i)));
+        let exists: bool = env.as_contract(&client.address, || {
+            env.storage().persistent().has(&agent_key)
+        });
+        assert!(exists, "agent batch_{} missing from storage", i);
+    }
+
+    // The batch summary event was emitted — check the event list is non-trivial.
+    let events = env.events().all();
+    // 20 agent_reg + 20 bond_lck + 1 batch_reg = 41 events minimum
+    assert!(events.len() >= 41, "expected at least 41 events, got {}", events.len());
+}
+
+#[test]
+fn batch_register_oversized_batch_of_21_returns_error() {
+    let (env, client) = setup();
+    let agents = make_batch(&env, 21, "toomany", "research");
+
+    assert_eq!(
+        client.try_batch_register(&agents),
+        Err(Ok(Error::BatchSizeLimitExceeded))
+    );
+
+    // No entries were processed — no agents in storage.
+    let agent_key = DataKey::Agent(Symbol::new(&env, "toomany_0"));
+    let exists: bool = env.as_contract(&client.address, || {
+        env.storage().persistent().has(&agent_key)
+    });
+    assert!(!exists, "oversized batch must not write any entries");
+}
+
+#[test]
+fn batch_register_partial_failure_one_duplicate() {
+    let (env, client) = setup();
+
+    // Pre-register one agent so entry 0 duplicates an existing ID.
+    let dup_owner = Address::generate(&env);
+    client.register_agent(&make_record(&env, "dup_agent", "coding", dup_owner.clone()));
+
+    // 3 entries: index 0 is a duplicate (already exists), 1 and 2 are valid.
+    let mut agents = Vec::new(&env);
+    agents.push_back(make_record(&env, "dup_agent", "coding", dup_owner));
+    agents.push_back(make_record(&env, "fresh_a", "coding", Address::generate(&env)));
+    agents.push_back(make_record(&env, "fresh_b", "coding", Address::generate(&env)));
+
+    let results = client.batch_register(&agents).unwrap();
+
+    assert_eq!(results.len(), 3);
+
+    // Entry 0 failed with AlreadyExists.
+    match results.get(0).unwrap() {
+        BatchResult::Err(code) => assert_eq!(code, Error::AlreadyExists as u32),
+        BatchResult::Ok(_) => panic!("duplicate entry unexpectedly succeeded"),
+    }
+    // Entries 1 and 2 succeeded.
+    assert!(matches!(results.get(1).unwrap(), BatchResult::Ok(_)));
+    assert!(matches!(results.get(2).unwrap(), BatchResult::Ok(_)));
+
+    // The two valid entries were written despite the failure.
+    for id in ["fresh_a", "fresh_b"] {
+        let agent_key = DataKey::Agent(Symbol::new(&env, id));
+        let exists: bool = env.as_contract(&client.address, || {
+            env.storage().persistent().has(&agent_key)
+        });
+        assert!(exists, "valid entry {} must be written", id);
+    }
+}
+
+#[test]
+fn batch_register_invalid_price_fails_entry_only() {
+    let (env, client) = setup();
+
+    let mut agents = Vec::new(&env);
+    // Valid entry.
+    agents.push_back(make_record(&env, "ok_agent", "research", Address::generate(&env)));
+    // Invalid entry: zero price.
+    let mut bad = make_record(&env, "bad_agent", "research", Address::generate(&env));
+    bad.price_stroops = 0;
+    agents.push_back(bad);
+    // Valid entry.
+    agents.push_back(make_record(&env, "ok_agent2", "research", Address::generate(&env)));
+
+    let results = client.batch_register(&agents).unwrap();
+
+    assert_eq!(results.len(), 3);
+    assert!(matches!(results.get(0).unwrap(), BatchResult::Ok(_)));
+    match results.get(1).unwrap() {
+        BatchResult::Err(code) => assert_eq!(code, Error::InvalidPrice as u32),
+        BatchResult::Ok(_) => panic!("zero-price entry unexpectedly succeeded"),
+    }
+    assert!(matches!(results.get(2).unwrap(), BatchResult::Ok(_)));
+}
+
+#[test]
+fn batch_register_single_entry_batch() {
+    let (env, client) = setup();
+    let agents = make_batch(&env, 1, "solo", "research");
+
+    let results = client.batch_register(&agents).unwrap();
+
+    assert_eq!(results.len(), 1);
+    assert!(matches!(results.get(0).unwrap(), BatchResult::Ok(_)));
+
+    let agent_key = DataKey::Agent(Symbol::new(&env, "solo_0"));
+    let exists: bool = env.as_contract(&client.address, || {
+        env.storage().persistent().has(&agent_key)
+    });
+    assert!(exists, "single-entry batch must write the agent");
+}
+
+#[test]
+fn batch_register_empty_batch_returns_empty_results() {
+    let (env, client) = setup();
+    let agents: Vec<AgentRecord> = Vec::new(&env);
+
+    let results = client.batch_register(&agents).unwrap();
+
+    assert_eq!(results.len(), 0);
+}
+
+#[test]
+fn batch_register_emits_batch_registered_event() {
+    let (env, client) = setup();
+
+    // Build 3 entries where entry 1 has an insufficient bond.
+    let mut agents = Vec::new(&env);
+    agents.push_back(make_record(&env, "ev_a", "research", Address::generate(&env)));
+    let mut bad = make_record(&env, "ev_b", "research", Address::generate(&env));
+    bad.bond_amount = 1; // below min bond
+    agents.push_back(bad);
+    agents.push_back(make_record(&env, "ev_c", "research", Address::generate(&env)));
+
+    let results = client.batch_register(&agents).unwrap();
+    assert_eq!(results.len(), 3);
+
+    // Find the (registry, batch_reg) event among the published events.
+    let events = env.events().all();
+    let mut found = false;
+    for i in 0..events.len() {
+        let (_, topics, data) = events.get(i).unwrap();
+        let t0 = Symbol::from_val(&env, &topics.get(0).unwrap());
+        let t1 = Symbol::from_val(&env, &topics.get(1).unwrap());
+        if t0 == symbol_short!("registry") && t1 == symbol_short!("batch_reg") {
+            found = true;
+            let summary: BatchRegisteredEvent =
+                BatchRegisteredEvent::from_val(&env, &data);
+            assert_eq!(summary.total, 3);
+            assert_eq!(summary.success_count, 2);
+            assert_eq!(summary.failure_count, 1);
+            assert_eq!(summary.failed_indices.len(), 1);
+            assert_eq!(summary.failed_indices.get(0).unwrap(), 1);
+        }
+    }
+    assert!(found, "(registry, batch_reg) event must be emitted");
+}
+
+#[test]
+fn batch_register_insufficient_bond_fails_entry() {
+    let (env, client) = setup();
+
+    let mut agents = Vec::new(&env);
+    let mut bad = make_record(&env, "poor_agent", "research", Address::generate(&env));
+    bad.bond_amount = 1;
+    agents.push_back(bad);
+
+    let results = client.batch_register(&agents).unwrap();
+
+    assert_eq!(results.len(), 1);
+    match results.get(0).unwrap() {
+        BatchResult::Err(code) => assert_eq!(code, Error::InsufficientBond as u32),
+        BatchResult::Ok(_) => panic!("under-bonded entry unexpectedly succeeded"),
+    }
+
+    let agent_key = DataKey::Agent(Symbol::new(&env, "poor_agent"));
+    let exists: bool = env.as_contract(&client.address, || {
+        env.storage().persistent().has(&agent_key)
+    });
+    assert!(!exists);
+}

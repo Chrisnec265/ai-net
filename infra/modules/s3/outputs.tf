@@ -1,0 +1,13 @@
+output "task_results_bucket_name" { value = aws_s3_bucket.task_results.bucket }
+output "task_results_bucket_arn" { value = aws_s3_bucket.task_results.arn }
+output "redis_backups_bucket_name" { value = aws_s3_bucket.redis_backups.bucket }
+output "redis_backups_bucket_arn" { value = aws_s3_bucket.redis_backups.arn }
+output "database_backups_bucket_name" { value = aws_s3_bucket.database_backups.bucket }
+output "database_backups_bucket_arn" { value = aws_s3_bucket.database_backups.arn }
+output "backup_verification_bucket_name" { value = aws_s3_bucket.backup_verification.bucket }
+output "backup_verification_bucket_arn" { value = aws_s3_bucket.backup_verification.arn }
+output "frontend_bucket_name" { value = aws_s3_bucket.frontend.bucket }
+output "frontend_bucket_arn" { value = aws_s3_bucket.frontend.arn }
+output "frontend_bucket_domain" { value = aws_s3_bucket.frontend.bucket_regional_domain_name }
+output "log_archive_bucket_name" { value = aws_s3_bucket.log_archive.bucket }
+output "log_archive_bucket_arn" { value = aws_s3_bucket.log_archive.arn }

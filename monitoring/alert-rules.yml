@@ -1,0 +1,251 @@
+# Prometheus alert rules for ai-net
+# Loaded by prometheus.yml when running the monitoring Docker Compose profile.
+
+groups:
+  - name: ai-net-backend
+    interval: 30s
+    rules:
+      # ── Service availability ─────────────────────────────────────────────
+      - alert: BackendDown
+        expr: ainet_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ai-net backend is down"
+          description: "The ai-net backend has been unreachable for more than 1 minute."
+
+      # ── High HTTP error rate ─────────────────────────────────────────────
+      - alert: HighHttpErrorRate
+groups:
+  - name: ai-net.sla
+    rules:
+      # ── Alert 1: HighAPIErrorRate ────────────────────────────────────────────
+      # Fires when 5xx responses exceed 5% of total requests over a 5-minute window.
+      - alert: HighAPIErrorRate
+        expr: |
+          (
+            sum(rate(http_requests_total{status=~"5.."}[5m]))
+            /
+            sum(rate(http_requests_total[5m]))
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High HTTP 5xx error rate"
+          description: "More than 5% of HTTP requests are returning 5xx errors over the last 5 minutes (current: {{ $value | humanizePercentage }})."
+
+      - alert: CriticalHttpErrorRate
+        expr: |
+          (
+            sum(rate(http_requests_total{status=~"5.."}[5m]))
+            /
+            sum(rate(http_requests_total[5m]))
+          ) > 0.20
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Critical HTTP 5xx error rate"
+          description: "More than 20% of HTTP requests are returning 5xx errors (current: {{ $value | humanizePercentage }})."
+
+      # ── HTTP latency ─────────────────────────────────────────────────────
+      - alert: HighHttpLatency
+        expr: |
+          histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le)) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High HTTP p95 latency"
+          description: "95th percentile HTTP request latency exceeds 2 seconds (current: {{ $value }}s)."
+
+      # ── Queue depth ──────────────────────────────────────────────────────
+      - alert: QueueDepthHigh
+        expr: ainet_queue_pending > 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Job queue depth is high"
+          description: "The job queue has more than 100 pending jobs for over 5 minutes (current: {{ $value }})."
+
+      - alert: QueueDepthCritical
+        expr: ainet_queue_pending > 500
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Job queue depth is critical"
+          description: "The job queue has more than 500 pending jobs (current: {{ $value }})."
+
+      # ── Database connection pools ────────────────────────────────────────
+      - alert: DatabasePoolWaitingQueueHigh
+        expr: db_pool_waiting_queue_size > 5
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SQLite connection pool is saturated"
+          description: "Database {{ $labels.database }} has more than 5 callers waiting for a connection for 1 minute."
+
+      # ── Task failures ────────────────────────────────────────────────────
+      - alert: HighTaskFailureRate
+        expr: |
+          (
+            sum(rate(tasks_failed_total[5m]))
+            /
+            (sum(rate(tasks_submitted_total[5m])) > 0)
+          ) > 0.10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High task failure rate"
+          description: "More than 10% of submitted tasks are failing (current: {{ $value | humanizePercentage }})."
+
+      # ── Agent health ─────────────────────────────────────────────────────
+      - alert: AgentUnhealthy
+        expr: agent_health_status == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agent {{ $labels.agent_id }} is unhealthy"
+          description: "Agent {{ $labels.agent_id }} has been reporting unhealthy status for more than 2 minutes."
+
+      - alert: AllAgentsOffline
+        expr: sum(agent_health_status) == 0 and count(agent_health_status) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "All registered agents are offline"
+          description: "Every registered agent is reporting an unhealthy status."
+
+      # ── Venice AI ────────────────────────────────────────────────────────
+      - alert: VeniceAIHighErrorRate
+        expr: |
+          (
+            sum(rate(venice_ai_calls_total{status="error"}[5m]))
+            /
+            sum(rate(venice_ai_calls_total[5m]))
+          ) > 0.10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High Venice AI error rate"
+          description: "More than 10% of Venice AI calls are failing (current: {{ $value | humanizePercentage }})."
+
+      # ── WebSocket connections ─────────────────────────────────────────────
+      - alert: WebSocketConnectionsHigh
+        expr: active_websocket_connections > 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High number of active WebSocket connections"
+          description: "More than 100 active WebSocket connections for 5 minutes (current: {{ $value }})."
+
+      # ── Memory pressure ──────────────────────────────────────────────────
+      - alert: HighMemoryUsage
+        expr: |
+          ainet_process_memory_heap_used_bytes / ainet_process_memory_heap_total_bytes > 0.90
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High heap memory usage"
+          description: "Node.js heap usage exceeds 90% for 5 minutes."
+
+  - name: ai-net-dashboard-thresholds
+    rules:
+      - alert: ApiErrorThresholdExceeded
+        expr: sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m])) > 0.05
+        labels:
+          severity: warning
+          description: "HTTP 5xx error rate exceeds 5%"
+      - alert: StellarPaymentFailureThresholdExceeded
+        expr: sum(rate(stellar_payment_failures_total[2m])) * 60 > 3
+        labels:
+          severity: warning
+          description: "Stellar payment failures exceed 3 per minute"
+          ) * 100 > 5
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High API error rate ({{ $value | humanize }}%)"
+          description: >
+            The percentage of 5xx HTTP responses has exceeded 5% over the last
+            5 minutes. Current value: {{ $value | humanize }}%.
+          runbook_url: "https://github.com/CodedSceptre/ai-net/blob/main/docs/runbooks/high-api-error-rate.md"
+
+  - name: ai-net.payments
+    rules:
+      # ── Alert 2: PaymentStuck ────────────────────────────────────────────────
+      # Fires when any payment has been in a 'locked' state for more than 30 minutes.
+      - alert: PaymentStuck
+        expr: |
+          (time() - payment_locked_since_seconds) > 1800
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Payment stuck in locked state for > 30 minutes"
+          description: >
+            Payment {{ $labels.taskId }} (node {{ $labels.nodeId }}) has been
+            locked for {{ $value | humanizeDuration }} without transitioning to
+            released or refunded.
+          runbook_url: "https://github.com/CodedSceptre/ai-net/blob/main/docs/runbooks/payment-stuck.md"
+
+  - name: ai-net.agents
+    rules:
+      # ── Alert 3: AllAgentsOffline ────────────────────────────────────────────
+      # Fires when the count of active agents has been zero for 2 continuous minutes.
+      - alert: AllAgentsOffline
+        expr: sum(ai_net_active_agents_total) == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "All agents have been offline for more than 2 minutes"
+          description: >
+            No active agents have been detected for the last 2 minutes.
+            Task processing is fully stopped.
+          runbook_url: "https://github.com/CodedSceptre/ai-net/blob/main/docs/runbooks/all-agents-offline.md"
+
+  - name: ai-net.dependencies
+    rules:
+      # ── Alert 4: StellarHorizonUnreachable ───────────────────────────────────
+      # Fires when the Stellar Horizon health probe has failed 3 consecutive times.
+      - alert: StellarHorizonUnreachable
+        expr: stellar_horizon_up == 0
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Stellar Horizon is unreachable"
+          description: >
+            The backend health check probe to Stellar Horizon has reported
+            stellar_horizon_up=0 for 3 consecutive minutes. Payment and
+            contract operations are likely failing.
+          runbook_url: "https://github.com/CodedSceptre/ai-net/blob/main/docs/runbooks/stellar-horizon-unreachable.md"
+
+  - name: ai-net.queue
+    rules:
+      # ── Alert 5: TaskQueueDepthHigh ──────────────────────────────────────────
+      # Fires when the task queue depth exceeds 100 for 10 continuous minutes.
+      - alert: TaskQueueDepthHigh
+        expr: ai_net_task_queue_depth > 100
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Task queue depth is high ({{ $value }} tasks)"
+          description: >
+            The task queue has contained more than 100 pending tasks for the
+            last 10 minutes. Current depth: {{ $value }}.
+          runbook_url: "https://github.com/CodedSceptre/ai-net/blob/main/docs/runbooks/task-queue-depth-high.md"

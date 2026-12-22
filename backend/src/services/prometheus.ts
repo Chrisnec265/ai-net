@@ -22,6 +22,8 @@ import os from 'os';
 import { createLogger } from '../utils/logger';
 import { metricsService } from './metrics';
 import type { RequestSample } from './metrics.types';
+import { queryMetrics } from '../db/queryMonitor';
+import { getCacheMetrics } from '../cache/metrics';
 
 const logger = createLogger({ component: 'prometheus' });
 
@@ -136,6 +138,7 @@ function collectQueueMetrics(): string {
     let processing = 0;
     let completed = 0;
     let failed = 0;
+    let deadLetter = 0;
 
     for (const row of rows) {
       const count = Number(row.count) || 0;
@@ -144,6 +147,7 @@ function collectQueueMetrics(): string {
         case 'processing': processing = count; break;
         case 'completed': completed = count; break;
         case 'failed': failed = count; break;
+        case 'dead-letter': deadLetter = count; break;
       }
     }
 
@@ -151,9 +155,46 @@ function collectQueueMetrics(): string {
     out += formatGauge('ainet_queue_processing', 'Currently processing jobs', processing);
     out += formatCounter('ainet_queue_completed_total', 'Total completed jobs', completed);
     out += formatCounter('ainet_queue_failed_total', 'Total failed jobs', failed);
+    out += formatGauge('ainet_queue_dead_letter_depth', 'Jobs currently in the dead-letter queue', deadLetter);
   } catch (err) {
     logger.debug({ err }, 'queue metrics unavailable');
   }
+  return out;
+}
+
+function collectDatabasePoolMetrics(): string {
+  let active = 0;
+  let total = 0;
+  let pending = 0;
+
+  try {
+    const { currentTaskPool } = require('../db/tasks') as typeof import('../db/tasks');
+    const { currentAgentPool } = require('../db/agents') as typeof import('../db/agents');
+    const { currentPaymentPool } = require('../db/index') as typeof import('../db/index');
+
+    for (const pool of [currentTaskPool(), currentAgentPool(), currentPaymentPool()]) {
+      if (!pool) continue;
+      const snapshot = pool.metrics();
+      active += snapshot.activeConnections;
+      total += snapshot.totalConnections;
+      pending += snapshot.pendingAcquires;
+    }
+  } catch (err) {
+    logger.debug({ err }, 'database pool metrics unavailable');
+  }
+
+  let out = '';
+  out += formatGauge('ainet_db_pool_active_connections', 'Active SQLite reader connections', active);
+  out += formatGauge('ainet_db_pool_total_connections', 'Open SQLite reader connections', total);
+  out += formatGauge('ainet_db_pool_pending_acquires', 'Callers waiting for a SQLite reader connection', pending);
+  return out;
+}
+
+function collectCacheMetrics(): string {
+  const metrics = getCacheMetrics();
+  let out = '';
+  out += formatCounter('ainet_cache_hits_total', 'Total cache hits', metrics.hits);
+  out += formatCounter('ainet_cache_misses_total', 'Total cache misses', metrics.misses);
   return out;
 }
 
@@ -194,6 +235,18 @@ function collectAgentMetrics(): string {
 
     const total = rows.reduce((sum, r) => sum + (Number(r.count) || 0), 0);
     out += formatGauge('ainet_agents_count', 'Total agent count', total);
+
+    // agents_cleaned_total counter (Issue #402)
+    try {
+      const { getAgentsCleanedTotal } = require('./agentCleanup') as typeof import('./agentCleanup');
+      out += formatCounter(
+        'ainet_agents_cleaned_total',
+        'Total agents fully cleaned up after deregistration',
+        getAgentsCleanedTotal(),
+      );
+    } catch {
+      // module may not be loaded yet; non-fatal
+    }
   } catch (err) {
     logger.debug({ err }, 'agent metrics unavailable');
   }
@@ -278,6 +331,35 @@ function collectLlmMetrics(samples: readonly RequestSample[]): string {
   return out;
 }
 
+function collectResultCacheMetrics(): string {
+  let out = '';
+  try {
+    const { getResultCacheMetrics } = require('../cache/resultCache') as typeof import('../cache/resultCache');
+    const { getCacheClient } = require('../cache/index') as typeof import('../cache/index');
+    const metrics = getResultCacheMetrics();
+    out += formatCounter('ainet_result_cache_hits_total', 'Total result cache hits', metrics.hits);
+    out += formatCounter('ainet_result_cache_misses_total', 'Total result cache misses', metrics.misses);
+    // Best-effort size gauge — works for both LRU and Redis drivers
+    getCacheClient().size().then((size: number) => {
+      // Fire-and-forget; gauge is updated on next scrape
+      void size;
+    }).catch(() => { /* ignore */ });
+    try {
+      const size = getCacheClient().size();
+      if (size instanceof Promise) {
+        // async — skip this scrape cycle, will show on next
+      } else {
+        out += formatGauge('ainet_result_cache_size', 'Current number of entries in the result cache', size as number);
+      }
+    } catch {
+      // size not available synchronously
+    }
+  } catch (err) {
+    logger.debug({ err }, 'result cache metrics unavailable');
+  }
+  return out;
+}
+
 function collectProcessMetrics(): string {
   const mem = process.memoryUsage();
   const uptimeSeconds = Math.floor(process.uptime());
@@ -323,7 +405,18 @@ export function generatePrometheusMetrics(): string {
   body += '\n';
   body += collectQueueMetrics();
   body += '\n';
+  body += collectDatabasePoolMetrics();
+  const queries = queryMetrics();
+  body += formatCounter('db_slow_queries_total', 'SQLite statements above the slow-query threshold', queries.slow);
+  body += formatCounter('db_cache_hits_total', 'SQLite query cache hits', queries.hits);
+  body += formatCounter('db_cache_misses_total', 'SQLite query cache misses', queries.misses);
+  body += formatHistogram('db_query_duration_ms', 'SQLite statement execution time in milliseconds', queries.buckets, queries.sum, queries.count);
+  body += '\n';
+  body += collectCacheMetrics();
+  body += '\n';
   body += collectLlmMetrics(samples);
+  body += '\n';
+  body += collectResultCacheMetrics();
   body += '\n';
   body += collectProcessMetrics();
 

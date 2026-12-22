@@ -1,27 +1,22 @@
 FROM node:20-alpine AS builder
 
 WORKDIR /app
-
 COPY package*.json ./
-COPY frontend/package*.json ./frontend/
+RUN npm ci --no-audit --no-fund
+COPY . .
+ARG VITE_API_BASE_URL
+RUN npm run build
 
-RUN npm install --workspace=frontend
+FROM nginx:alpine AS production
 
-COPY frontend/ ./frontend/
+COPY nginx.conf /etc/nginx/nginx.conf
+COPY --from=builder /app/dist /usr/share/nginx/html
 
-WORKDIR /app/frontend
-RUN npm run build || true
+USER nginx
+EXPOSE 80
 
-FROM node:20-alpine AS runner
+HEALTHCHECK --interval=5s --timeout=3s --retries=5 \
+  CMD wget --no-verbose --tries=1 --spider http://127.0.0.1:80/ || exit 1
 
-WORKDIR /app/frontend
-
-ENV NODE_ENV=production
-ENV PORT=5173
-
-COPY --from=builder /app/node_modules /app/node_modules
-COPY --from=builder /app/frontend /app/frontend
-
-EXPOSE 5173
-
-CMD ["npm", "run", "preview", "--", "--host", "0.0.0.0", "--port", "5173"]
+ENTRYPOINT []
+CMD ["nginx", "-g", "daemon off;"]

@@ -8,7 +8,6 @@ import ReactFlow, {
   ConnectionLineType,
   Edge,
   MarkerType,
-  MiniMapNodeProps,
   Node,
   NodeProps,
   Position,
@@ -19,6 +18,7 @@ import ReactFlow, {
 import 'reactflow/dist/style.css';
 import type { DagEdge, DagNode } from '../../services/taskService';
 import styles from './DAGPreview.module.css';
+import { useMediaQuery } from '../../hooks/useMediaQuery';
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
@@ -49,16 +49,16 @@ export interface PreviewNodeData {
 // ─── Capability colour map ──────────────────────────────────────────────────
 
 const CAPABILITY_COLORS: Record<string, string> = {
-  research: '#38bdf8',
-  risk:     '#f59e0b',
-  coding:   '#a78bfa',
-  design:   '#34d399',
-  report:   '#fb7185',
+  research: 'var(--accent-info)',
+  risk: 'var(--status-warning)',
+  coding: 'var(--accent-text-strong)',
+  design: 'var(--status-success)',
+  report: 'var(--status-danger)',
 };
 
 function capabilityColor(capability?: string): string {
-  if (!capability) return '#8b5cf6';
-  return CAPABILITY_COLORS[capability.toLowerCase()] ?? '#8b5cf6';
+  if (!capability) return 'var(--accent)';
+  return CAPABILITY_COLORS[capability.toLowerCase()] ?? 'var(--accent)';
 }
 
 // ─── Tooltip component ──────────────────────────────────────────────────────
@@ -192,9 +192,8 @@ function FitViewButton() {
 
 // ─── MiniMap node coloring ──────────────────────────────────────────────────
 
-function miniMapNodeColor(node: MiniMapNodeProps): string {
-  const data = node.data as PreviewNodeData | undefined;
-  return capabilityColor(data?.capability ?? data?.label);
+function miniMapNodeColor(node: Node<PreviewNodeData>): string {
+  return capabilityColor(node.data.capability ?? node.data.label);
 }
 
 // ─── Main component (needs Provider for useReactFlow) ───────────────────────
@@ -207,6 +206,9 @@ interface InnerProps {
 function DAGPreviewInner({ nodes, edges }: InnerProps) {
   const { t } = useTranslation();
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  // On viewports below 768px switch to vertical top-to-bottom node stacking.
+  // Horizontal DAGs are unreadable on narrow screens.
+  const isMobile = useMediaQuery('(max-width: 767px)');
 
   const flowNodes = useMemo<Node<PreviewNodeData>[]>(
     () =>
@@ -225,14 +227,15 @@ function DAGPreviewInner({ nodes, edges }: InnerProps) {
             status: ext.status as PreviewNodeData['status'],
             selected: isSelected,
           },
-          // Lay out horizontally; if only 1 node vertically centre it
-          position: { x: index * 230, y: 60 },
+          // Vertical layout on mobile, horizontal on desktop
+          position: isMobile
+            ? { x: 60, y: index * 110 }
+            : { x: index * 230, y: 60 },
           selected: isSelected,
-          // Nodes are not draggable in preview — only in full task detail view
           draggable: false,
         };
       }),
-    [nodes, selectedNodeId],
+    [nodes, selectedNodeId, isMobile],
   );
 
   const flowEdges = useMemo<Edge[]>(
@@ -243,7 +246,7 @@ function DAGPreviewInner({ nodes, edges }: InnerProps) {
         target: edge.target,
         animated: true,
         type: 'smoothstep',
-        style: { stroke: '#4b5563', strokeWidth: 2 },
+        style: { stroke: 'var(--border-strong)', strokeWidth: 2 },
         markerEnd: {
           type: MarkerType.ArrowClosed,
           color: 'var(--text-secondary)',
@@ -280,9 +283,9 @@ function DAGPreviewInner({ nodes, edges }: InnerProps) {
         connectionLineType={ConnectionLineType.SmoothStep}
         // ── Interaction toggles ─────────────────────────────────────────────
         zoomOnScroll
-        zoomOnPinch
+        zoomOnPinch={true}
         zoomOnDoubleClick={false}
-        panOnDrag
+        panOnDrag={true}
         panOnScroll={false}
         nodesConnectable={false}
         nodesDraggable={false}
@@ -291,10 +294,10 @@ function DAGPreviewInner({ nodes, edges }: InnerProps) {
         attributionPosition="bottom-left"
         proOptions={{ hideAttribution: false }}
       >
-        {/* Dot-grid background matching dark theme */}
+        {/* Dot-grid background adapts to the active theme. */}
         <Background
           variant={BackgroundVariant.Dots}
-          color="#1e293b"
+          color="var(--surface-elevated)"
           gap={20}
           size={1}
         />
@@ -309,7 +312,7 @@ function DAGPreviewInner({ nodes, edges }: InnerProps) {
         {/* Mini-map for large graphs */}
         <MiniMap
           nodeColor={miniMapNodeColor}
-          maskColor="rgba(10, 14, 20, 0.8)"
+          maskColor="var(--surface-backdrop)"
           className={styles.minimap}
           aria-label={t('agent.dag.minimap')}
           data-testid="dag-minimap"

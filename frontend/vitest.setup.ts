@@ -1,8 +1,27 @@
 import '@testing-library/jest-dom/vitest';
 import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
+import { configureAxe } from 'vitest-axe';
+import * as axeMatchers from 'vitest-axe/matchers';
 
 import { i18nBaseOptions } from './src/i18n/options';
+
+// ── axe-core: extend Vitest expect with accessibility matchers ────────────────
+// toHaveNoViolations() fails a test when axe finds critical or serious WCAG
+// violations.  Import and run `axe(container)` in any component test to check.
+expect.extend(axeMatchers);
+// Guard against versions of vitest-axe that don't export the matcher.
+if (typeof toHaveNoViolations === 'object' && toHaveNoViolations !== null) {
+  expect.extend(toHaveNoViolations);
+}
+
+// Configure axe to only fail on critical/serious violations in tests
+// (the full audit script reports all severity levels).
+export const axe = configureAxe({
+  rules: {
+    // Enforce WCAG 2.1 AA for all new component tests
+  },
+});
 
 class ResizeObserverMock {
   observe() {}

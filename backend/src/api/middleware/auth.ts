@@ -1,4 +1,5 @@
 import type { Request, Response, NextFunction } from 'express';
+import type { AuthService } from "../../services/authService";
 import { getConfig } from '../../config/index';
 import { getAuthService } from '../../services/auth';
 import type { AccessTokenPayload } from '../../services/auth/tokenService';
@@ -7,6 +8,7 @@ declare global {
   namespace Express {
     interface Request {
       user?: AccessTokenPayload;
+      wallet?: string;
     }
   }
 }
@@ -29,25 +31,62 @@ export function authMiddleware(req: Request, res: Response, next: NextFunction):
   const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
 
   if (token) {
-    // Try validating as session access token
     try {
       const payload = getAuthService().verifyAccessToken(token);
       req.user = payload;
       return next();
     } catch {
-      // If token is not a valid session token, fallback to checking static API_KEYS
       if (keys && keys.has(token)) {
         return next();
       }
+
+      if (keys) {
+        const error = new Error("Unauthorized") as Error & { statusCode?: number };
+        error.statusCode = 401;
+        return next(error);
+      }
+
       res.status(401).json({ error: "Unauthorized", message: "Invalid or expired token" });
       return;
     }
   }
 
   if (!keys) {
+    return next();
+  }
+
+  const error = new Error("Unauthorized") as Error & { statusCode?: number };
+  error.statusCode = 401;
+  return next(error);
+}
+
+export const sessionAuthMiddleware = authMiddleware;
+
+export function walletAuthMiddleware(service?: AuthService) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const authorization = req.get("authorization") ?? "";
+    const token = /^Bearer ([^\s]+)$/i.exec(authorization)?.[1];
+    if (!token || !service) {
+      res.status(401).json({ error: "UNAUTHORIZED" });
+      return;
+    }
+    try {
+      req.user = service.verifyAccessToken(token);
+      req.wallet = req.user.sub;
+    } catch {
+      res.status(401).json({ error: "UNAUTHORIZED" });
+      return;
+    }
+    next();
+  };
+}
+
+export function requireWalletAuthMiddleware(req: Request, res: Response, next: NextFunction): void {
+  if (req.wallet) {
     next();
     return;
   }
+  res.status(401).json({ error: "UNAUTHORIZED" });
 }
 
 /**
@@ -111,22 +150,55 @@ function readPresentedKey(req: Request): string {
  *
  * Accepts `X-Admin-API-Key: <key>` or `Authorization: Bearer <key>`. Unlike
  * {@link authMiddleware}, this middleware **fails closed**: when
- * `ADMIN_API_KEY` is not configured the endpoint responds 503, so an
+ * `ADMIN_API_KEY` is not configured the endpoint still responds 403, so an
  * unconfigured deployment never exposes admin data anonymously.
+ *
+ * Per the admin API contract, every unauthorized response (missing key,
+ * invalid key, or unconfigured server) is a 403 so callers cannot probe
+ * whether the admin surface exists.
  */
 export function adminAuthMiddleware(req: Request, res: Response, next: NextFunction): void {
   const expected = resolveAdminApiKey();
+  const auth = req.headers["authorization"] ?? "";
+  const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+
+  if (bearer.split(".").length === 3) {
+    try {
+      const payload = getAuthService().verifyAccessToken(bearer);
+      req.user = payload;
+      const scopes = Array.isArray(payload.scope)
+        ? payload.scope
+        : (payload.scope ?? "").split(/\s+/).filter(Boolean);
+      if (scopes.includes("admin")) {
+        next();
+        return;
+      }
+      res.status(403).json({ error: "Forbidden", message: "Admin scope required" });
+      return;
+    } catch {
+      if (!expected) {
+        res.status(503).json({
+          error: "Admin API not configured",
+          message: "Set ADMIN_API_KEY to enable admin endpoints.",
+        });
+        return;
+      }
+    }
+  }
+
   if (!expected) {
-    res.status(503).json({
-      error: "Admin API not configured",
-      message: "Set ADMIN_API_KEY to enable admin endpoints.",
+    res.status(403).json({
+      error: "Forbidden",
+      message: "Admin API not configured. Set ADMIN_API_KEY to enable admin endpoints.",
     });
     return;
   }
 
-  const presented = readPresentedKey(req);
+  const presented = req.headers["x-admin-api-key"]
+    ? readPresentedKey(req)
+    : bearer;
   if (!presented || !timingSafeEquals(presented, expected)) {
-    res.status(401).json({ error: "Unauthorized" });
+    res.status(403).json({ error: "Forbidden" });
     return;
   }
 

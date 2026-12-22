@@ -4,12 +4,39 @@
   padding: 24px;
 }
 
+/* ── Filter panel + results two-column layout ────────────────────────────────── */
+.contentLayout {
+  display: flex;
+  align-items: flex-start;
+  gap: 20px;
+}
+
+.resultsColumn {
+  flex: 1;
+  min-width: 0; /* allow children to shrink within flex row */
+}
+
+@media (max-width: 768px) {
+  .contentLayout {
+    flex-direction: column;
+  }
+}
+
 .header {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
   margin-bottom: 20px;
+}
+
+.searchSection {
+  margin-bottom: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
 }
 
 .title {
@@ -22,6 +49,148 @@
   color: var(--text-secondary);
   font-size: 0.9rem;
   margin: 6px 0 0;
+}
+
+/* ── Mobile filter bottom sheet trigger ─────────────────────────────────────── */
+
+/**
+ * On mobile viewports the filter bar collapses to a floating button that opens
+ * a bottom sheet. The button is hidden on desktop where the filter bar renders
+ * inline.
+ */
+.filterToggleBtn {
+  display: none;
+}
+
+/* ── Mobile bottom sheet overlay ────────────────────────────────────────────── */
+.filterSheet {
+  display: none;
+}
+
+/* ── Mobile responsive overrides ────────────────────────────────────────────── */
+
+@media (max-width: 767px) {
+  .page {
+    padding: 16px;
+  }
+
+  /* Stack title + view toggle vertically, title fills available width */
+  .header {
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .title {
+    font-size: 1.4rem;
+  }
+
+  /* Show floating filter button on mobile */
+  .filterToggleBtn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    position: fixed;
+    bottom: 24px;
+    right: 20px;
+    z-index: 900;
+    padding: 12px 18px;
+    min-height: 44px;
+    min-width: 44px;
+    border-radius: 999px;
+    border: none;
+    background: var(--accent, #3b82f6);
+    color: #fff;
+    font-size: 0.875rem;
+    font-weight: 700;
+    box-shadow: 0 4px 16px rgba(59, 130, 246, 0.4);
+    cursor: pointer;
+    transition: transform 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .filterToggleBtn:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 6px 20px rgba(59, 130, 246, 0.5);
+  }
+
+  .filterToggleBtn:active {
+    transform: scale(0.96);
+  }
+
+  .filterToggleBtn:focus-visible {
+    outline: 2px solid #fff;
+    outline-offset: 2px;
+  }
+
+  /* Bottom sheet overlay backdrop */
+  .filterSheet {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    pointer-events: none;
+  }
+
+  .filterSheet[data-open="true"] {
+    pointer-events: auto;
+  }
+
+  .filterSheetBackdrop {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.5);
+    opacity: 0;
+    transition: opacity 0.25s ease;
+  }
+
+  .filterSheet[data-open="true"] .filterSheetBackdrop {
+    opacity: 1;
+  }
+
+  .filterSheetPanel {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: var(--bg-primary, #fff);
+    border-top-left-radius: 20px;
+    border-top-right-radius: 20px;
+    padding: 20px 16px;
+    padding-bottom: calc(20px + env(safe-area-inset-bottom));
+    max-height: 80vh;
+    overflow-y: auto;
+    transform: translateY(100%);
+    transition: transform 0.3s cubic-bezier(0.32, 0.72, 0, 1);
+    box-shadow: 0 -4px 32px rgba(0, 0, 0, 0.15);
+  }
+
+  .filterSheet[data-open="true"] .filterSheetPanel {
+    transform: translateY(0);
+  }
+
+  .filterSheetHandle {
+    width: 40px;
+    height: 4px;
+    background: var(--border-color, #e2e8f0);
+    border-radius: 2px;
+    margin: 0 auto 16px;
+  }
+
+  /* Minimum 44px tap targets for all interactive elements */
+  .retryButton {
+    min-height: 44px;
+    padding: 10px 16px;
+  }
+}
+
+@media (min-width: 768px) and (max-width: 1023px) {
+  .page {
+    padding: 20px;
+  }
+
+  .title {
+    font-size: 1.6rem;
+  }
 }
 
 .errorBox {
@@ -58,7 +227,7 @@
 }
 
 .retryButton:active {
-  background: rgba(239, 68, 68, 0.4);
+  background: color-mix(in srgb, var(--status-danger) 40%, transparent);
   transform: scale(0.96);
 }
 
@@ -105,4 +274,336 @@
   grid-template-columns: repeat(6, 1fr);
   gap: 1rem;
   padding: 0 16px;
+}
+
+.marketplaceLayout {
+  min-width: 0;
+}
+
+.filterSidebar {
+  display: none;
+}
+
+.marketplaceResults {
+  min-width: 0;
+}
+
+.resultsToolbar {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  min-height: 44px;
+  margin-bottom: 8px;
+}
+
+.tabletFilterButton,
+.mobileSortButton,
+.desktopSortControl,
+.floatingFilterButton,
+.compareAction {
+  display: none;
+}
+
+.desktopSortControl {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.desktopSortControl select {
+  min-width: 190px;
+  min-height: 44px;
+  padding: 8px 32px 8px 12px;
+  border: 1px solid var(--panel-border);
+  border-radius: var(--radius-md, 8px);
+  background: var(--surface-glass-subtle);
+  color: var(--text-primary);
+}
+
+.sheetBackdrop {
+  position: fixed;
+  z-index: 1000;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: rgb(12 18 27 / 52%);
+}
+
+.mobileSheet {
+  position: fixed;
+  z-index: 1001;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  height: 50dvh;
+  max-height: 90dvh;
+  padding: 8px 18px max(16px, env(safe-area-inset-bottom));
+  border: 1px solid var(--panel-border);
+  border-bottom: 0;
+  border-radius: 16px 16px 0 0;
+  background: var(--surface-primary, var(--surface));
+  box-shadow: 0 -12px 40px rgb(0 0 0 / 20%);
+  transition: height 180ms ease;
+}
+
+.mobileSheetExpanded {
+  height: 90dvh;
+}
+
+.sheetHandle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 28px;
+  width: 100%;
+  border: 0;
+  background: transparent;
+}
+
+.sheetHandle span {
+  width: 40px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--text-muted);
+}
+
+.sheetHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 48px;
+  border-bottom: 1px solid var(--panel-border);
+}
+
+.sheetHeader h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+.sheetClose,
+.compareTray button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  border: 1px solid var(--panel-border);
+  border-radius: var(--radius-md, 8px);
+  background: transparent;
+  color: var(--text-primary);
+}
+
+.sheetContent {
+  overflow: auto;
+  flex: 1;
+  min-height: 0;
+  padding-top: 16px;
+}
+
+.sortOption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 56px;
+  padding: 8px 4px;
+  border: 0;
+  border-bottom: 1px solid var(--panel-border);
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+}
+
+.compareContent {
+  overflow-x: auto;
+}
+
+.compareRow {
+  display: grid;
+  grid-template-columns: minmax(84px, 0.55fr) repeat(2, minmax(120px, 1fr));
+  gap: 12px;
+  min-width: 360px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--panel-border);
+  color: var(--text-primary);
+  font-size: 0.88rem;
+  overflow-wrap: anywhere;
+}
+
+.compareRow > :first-child {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.compareTray {
+  display: none;
+}
+
+@media (min-width: 1025px) {
+  .marketplaceLayout {
+    display: grid;
+    grid-template-columns: minmax(210px, 250px) minmax(0, 1fr);
+    align-items: start;
+    gap: 28px;
+  }
+
+  .filterSidebar {
+    display: block;
+    position: sticky;
+    top: 24px;
+    align-self: start;
+  }
+}
+
+@media (min-width: 768px) and (max-width: 1024px) {
+  .filterSidebarOpen {
+    display: block;
+    margin-bottom: 20px;
+    padding: 16px;
+    border: 1px solid var(--panel-border);
+    border-radius: var(--radius-lg, 8px);
+  }
+
+  .tabletFilterButton {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-width: 112px;
+    min-height: 44px;
+    padding: 8px 14px;
+    border: 1px solid var(--panel-border);
+    border-radius: var(--radius-md, 8px);
+    background: var(--surface-glass-subtle);
+    color: var(--text-primary);
+  }
+
+  .resultsToolbar {
+    justify-content: flex-start;
+  }
+}
+
+@media (max-width: 767px) {
+  .page {
+    padding: 16px 12px 100px;
+  }
+
+  .header {
+    align-items: center;
+    margin-bottom: 16px;
+  }
+
+  .title {
+    font-size: 1.45rem;
+  }
+
+  .marketplaceLayout {
+    display: block;
+  }
+
+  .filterSidebar {
+    display: none;
+  }
+
+  .resultsToolbar {
+    justify-content: flex-end;
+    min-height: 48px;
+  }
+
+  .desktopSortControl {
+    display: none;
+  }
+
+  .mobileSortButton {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 44px;
+    max-width: 100%;
+    padding: 8px 12px;
+    border: 1px solid var(--panel-border);
+    border-radius: var(--radius-md, 8px);
+    background: var(--surface-glass-subtle);
+    color: var(--text-primary);
+    font-size: 0.84rem;
+  }
+
+  .floatingFilterButton {
+    position: fixed;
+    z-index: 900;
+    right: 16px;
+    bottom: max(16px, env(safe-area-inset-bottom));
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 56px;
+    padding: 0 18px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--accent-info);
+    color: var(--text-inverse);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 22%);
+    font-weight: 700;
+  }
+
+  .compareTray {
+    position: fixed;
+    z-index: 899;
+    right: 12px;
+    bottom: calc(max(16px, env(safe-area-inset-bottom)) + 68px);
+    left: 12px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 56px;
+    padding: 6px 8px 6px 14px;
+    border: 1px solid var(--panel-border);
+    border-radius: var(--radius-lg, 8px);
+    background: var(--surface-primary, var(--surface));
+    box-shadow: 0 6px 20px rgb(0 0 0 / 18%);
+    color: var(--text-primary);
+    font-size: 0.83rem;
+  }
+
+  .compareTray > span {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .compareAction {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    padding: 0 12px;
+    border: 0 !important;
+    border-radius: var(--radius-md, 8px);
+    background: var(--accent-info) !important;
+    color: var(--text-inverse) !important;
+    font-weight: 700;
+  }
+
+  .sheetHandle,
+  .sheetClose,
+  .sortOption,
+  .floatingFilterButton,
+  .compareTray button {
+    min-height: 44px;
+  }
+
+  .retryButton,
+  .viewToggleBtn {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }

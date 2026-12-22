@@ -25,6 +25,7 @@
  */
 
 import Database from "better-sqlite3";
+import { QueryMonitor } from "./queryMonitor";
 import { createLogger } from "../utils/logger";
 
 const logger = createLogger({ component: "db-pool" });
@@ -43,6 +44,20 @@ export interface PoolOptions {
   healthCheck?: boolean;
   /** Applied to every new connection, e.g. to create tables. */
   onCreate?: (db: Database.Database) => void;
+  /**
+   * Log statements at or above this duration (ms). Defaults to
+   * `SLOW_QUERY_LOG_THRESHOLD_MS` or 100ms. `0` logs every statement;
+   * a negative value disables slow-query logging.
+   */
+  slowQueryThresholdMs?: number;
+  /** Test/observability hook invoked in addition to the warn logger. */
+  onSlowQuery?: (info: SlowQueryInfo) => void;
+}
+
+/** Timing information for a statement that crossed the slow-query threshold. */
+export interface SlowQueryInfo {
+  sql: string;
+  durationMs: number;
 }
 
 /** Point-in-time view of pool utilisation. */
@@ -67,6 +82,9 @@ export interface PoolMetrics {
   averageWaitMs: number;
   /** Longest wait for a reader, in ms. */
   maxWaitMs: number;
+  acquireWaitBuckets: Record<string, number>;
+  acquireWaitCount: number;
+  acquireWaitSumSeconds: number;
 }
 
 /** A pooled SQLite database. */
@@ -103,6 +121,14 @@ export interface SqlitePool {
 export const DEFAULT_MIN_CONNECTIONS = 2;
 export const DEFAULT_MAX_CONNECTIONS = 10;
 export const DEFAULT_ACQUIRE_TIMEOUT_MS = 5_000;
+export const DEFAULT_SLOW_QUERY_THRESHOLD_MS = 100;
+
+function resolveSlowQueryThreshold(): number {
+  const raw = process.env.SLOW_QUERY_LOG_THRESHOLD_MS;
+  if (raw === undefined || raw.trim() === "") return DEFAULT_SLOW_QUERY_THRESHOLD_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : DEFAULT_SLOW_QUERY_THRESHOLD_MS;
+}
 
 interface Waiter {
   resolve: (db: Database.Database) => void;
@@ -130,15 +156,11 @@ export class PoolClosedError extends Error {
 }
 
 function applyPragmas(db: Database.Database, readonly: boolean): void {
-  // WAL lets readers and the writer proceed concurrently. It is a property of
-  // the database file, so setting it on the writer covers every connection,
-  // but a read-only handle cannot set it at all.
-  if (!readonly) {
-    db.pragma("journal_mode = WAL");
-    // NORMAL is the recommended durability level under WAL: still crash-safe,
-    // without an fsync on every commit.
-    db.pragma("synchronous = NORMAL");
+  const journalMode = db.pragma(readonly ? "journal_mode" : "journal_mode = WAL", { simple: true });
+  if (journalMode !== "wal" && !db.memory) {
+    throw new Error(`SQLite WAL mode is required for ${db.name} (got ${String(journalMode)})`);
   }
+  db.pragma("synchronous = NORMAL");
   db.pragma("busy_timeout = 5000");
   db.pragma("foreign_keys = ON");
 }
@@ -157,16 +179,34 @@ export function createPool(options: PoolOptions): SqlitePool {
     acquireTimeoutMs = DEFAULT_ACQUIRE_TIMEOUT_MS,
     healthCheck = true,
     onCreate,
+    slowQueryThresholdMs = resolveSlowQueryThreshold(),
+    onSlowQuery,
   } = options;
 
   if (min < 1) throw new RangeError("pool min must be at least 1");
   if (max < min) throw new RangeError("pool max must be >= min");
 
-  // The writer also creates the file and runs `onCreate`, so it must exist
-  // before any read-only handle is opened.
-  const writer = new Database(filePath);
-  applyPragmas(writer, false);
-  onCreate?.(writer);
+  const monitor = new QueryMonitor({ thresholdMs: slowQueryThresholdMs, onSlowQuery });
+  function open(readonly: boolean): Database.Database {
+    const db = new Database(filePath, { readonly });
+    try {
+      applyPragmas(db, readonly);
+      monitor.attach(db);
+      return db;
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  }
+
+  // The writer creates the file and schema before any read-only handle opens.
+  const writer = open(false);
+  try {
+    onCreate?.(writer);
+  } catch (error) {
+    writer.close();
+    throw error;
+  }
 
   const idle: Database.Database[] = [];
   const waiters: Waiter[] = [];
@@ -182,10 +222,13 @@ export function createPool(options: PoolOptions): SqlitePool {
   let failedHealthChecks = 0;
   let totalWaitMs = 0;
   let maxWaitMs = 0;
+  const acquireWaitBounds = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5];
+  const acquireWaitBuckets = Object.fromEntries(acquireWaitBounds.map((bound) => [String(bound), 0]));
+  let acquireWaitCount = 0;
+  let acquireWaitSumSeconds = 0;
 
   function openReader(): Database.Database {
-    const db = new Database(filePath, { readonly: true });
-    applyPragmas(db, true);
+    const db = open(true);
     openReaders += 1;
     return db;
   }
@@ -222,6 +265,12 @@ export function createPool(options: PoolOptions): SqlitePool {
     totalAcquires += 1;
     totalWaitMs += ms;
     if (ms > maxWaitMs) maxWaitMs = ms;
+    const seconds = ms / 1000;
+    acquireWaitCount += 1;
+    acquireWaitSumSeconds += seconds;
+    for (const bound of acquireWaitBounds) {
+      if (seconds <= bound) acquireWaitBuckets[String(bound)] += 1;
+    }
   }
 
   function acquire(): Promise<Database.Database> {
@@ -313,10 +362,16 @@ export function createPool(options: PoolOptions): SqlitePool {
 
   async function read<T>(fn: (db: Database.Database) => T | PromiseLike<T>): Promise<T> {
     const db = await acquire();
+    const acquiredAt = Date.now();
+    const leakTimer = setTimeout(() => {
+      logger.warn({ filePath, heldMs: Date.now() - acquiredAt }, "database connection held for over 30 seconds");
+    }, 30_000);
+    leakTimer.unref();
     try {
       // Awaited so an async body cannot outlive the connection it is using.
       return await fn(db);
     } finally {
+      clearTimeout(leakTimer);
       release(db);
     }
   }
@@ -367,12 +422,16 @@ export function createPool(options: PoolOptions): SqlitePool {
       failedHealthChecks,
       averageWaitMs: totalAcquires === 0 ? 0 : totalWaitMs / totalAcquires,
       maxWaitMs,
+      acquireWaitBuckets: { ...acquireWaitBuckets },
+      acquireWaitCount,
+      acquireWaitSumSeconds,
     };
   }
 
   async function close(): Promise<void> {
     if (closed) return;
     closed = true;
+    stopOptimize();
 
     // Reject anyone still queued; they will never be served.
     while (waiters.length > 0) {
@@ -395,7 +454,11 @@ export function createPool(options: PoolOptions): SqlitePool {
     }
 
     try {
-      writer.close();
+      try {
+        writer.pragma("wal_checkpoint(FULL)");
+      } finally {
+        writer.close();
+      }
     } catch {
       // Best effort.
     }
@@ -404,9 +467,16 @@ export function createPool(options: PoolOptions): SqlitePool {
   }
 
   // Warm the pool to `min` so the first requests do not pay connection setup.
-  for (let i = 0; i < min; i += 1) {
-    idle.push(openReader());
+  try {
+    for (let i = 0; i < min; i += 1) {
+      idle.push(openReader());
+    }
+  } catch (error) {
+    idle.forEach(closeHandle);
+    writer.close();
+    throw error;
   }
+  const stopOptimize = monitor.scheduleOptimize(writer);
 
   return {
     read,

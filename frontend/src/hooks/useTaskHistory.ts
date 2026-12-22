@@ -1,6 +1,8 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useCallback, useMemo } from 'react';
 import type { TaskResponse, NodeStatus } from '../types/api';
-import { apiClient } from '../services/api';
+import { useWallet } from '../context/WalletContext';
+import { useTasks } from './useTasks';
+import { mergePendingTasks } from '../services/optimisticTasks';
 
 // ─── Filter types ────────────────────────────────────────────────────────────
 
@@ -26,6 +28,13 @@ export const DEFAULT_FILTERS: TaskHistoryFilters = {
 
 // ─── URL serialisation ───────────────────────────────────────────────────────
 
+/**
+ * Deserialises filter state from URL search params.
+ *
+ * @param params - The `URLSearchParams` instance to parse (e.g. from `useSearchParams()`).
+ * @returns A {@link TaskHistoryFilters} object with values populated from the
+ *   params, falling back to defaults for any missing keys.
+ */
 export function filtersFromSearchParams(
   params: URLSearchParams
 ): TaskHistoryFilters {
@@ -39,6 +48,16 @@ export function filtersFromSearchParams(
   };
 }
 
+/**
+ * Serialises non-default filter values into a plain object suitable for
+ * constructing URL search params.
+ *
+ * Only fields that differ from their defaults are included so the URL stays
+ * clean.
+ *
+ * @param filters - Current filter state to serialise.
+ * @returns A `Record<string, string>` containing only the non-default filter entries.
+ */
 export function filtersToSearchParams(
   filters: TaskHistoryFilters
 ): Record<string, string> {
@@ -54,7 +73,13 @@ export function filtersToSearchParams(
 
 // ─── Derived helpers ─────────────────────────────────────────────────────────
 
-/** Compute the total duration (ms) of a task. Returns undefined when unknown. */
+/**
+ * Computes the total wall-clock duration of a task in milliseconds.
+ *
+ * @param task - The {@link TaskResponse} whose timestamps are inspected.
+ * @returns Duration in milliseconds, or `undefined` when either timestamp is
+ *   missing or the end precedes the start.
+ */
 export function getTaskDuration(task: TaskResponse): number | undefined {
   if (!task.createdAt || !task.updatedAt) return undefined;
   const start = new Date(task.createdAt).getTime();
@@ -62,7 +87,14 @@ export function getTaskDuration(task: TaskResponse): number | undefined {
   return end > start ? end - start : undefined;
 }
 
-/** Rough cost estimate: sum agent costs derived from agentType. */
+/**
+ * Estimates the total cost of a task in XLM by summing per-agent-type costs
+ * across all DAG nodes.
+ *
+ * @param task - The {@link TaskResponse} whose DAG nodes are costed.
+ * @returns Estimated cost in XLM as a floating-point number; `0` when the
+ *   task has no DAG nodes.
+ */
 export function getTaskCost(task: TaskResponse): number {
   if (!task.dag || !task.dag.length) return 0;
   const costs: Record<string, number> = {
@@ -79,7 +111,13 @@ export function getTaskCost(task: TaskResponse): number {
   }, 0);
 }
 
-/** Unique agent types used across a task's DAG */
+/**
+ * Returns the unique set of agent capability types used across a task's DAG.
+ *
+ * @param task - The {@link TaskResponse} to inspect.
+ * @returns Deduplicated array of capability strings (e.g. `["research", "report"]`),
+ *   or an empty array when the task has no DAG.
+ */
 export function getTaskAgentTypes(task: TaskResponse): string[] {
   if (!task.dag) return [];
   const types = new Set<string>();
@@ -93,7 +131,14 @@ export function getTaskAgentTypes(task: TaskResponse): string[] {
   return Array.from(types);
 }
 
-/** Format ms duration as human-readable string */
+/**
+ * Formats a duration expressed in milliseconds as a human-readable string.
+ *
+ * Examples: `"450ms"`, `"3.2s"`, `"2m 15s"`, `"10m"`.
+ *
+ * @param ms - Duration in milliseconds.
+ * @returns Human-readable duration string.
+ */
 export function formatDuration(ms: number): string {
   if (ms < 1000) return `${ms}ms`;
   if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
@@ -181,98 +226,34 @@ export interface UseTaskHistoryResult {
   availableAgentTypes: string[];
 }
 
+/**
+ * Fetches and manages the task history for the connected wallet.
+ *
+ * Loads wallet-scoped tasks from `GET /api/tasks` using offset
+ * pagination. Client-side filtering (status, agent type, date range, search)
+ * and a zoom window are applied to the full fetched list without additional
+ * network requests. Comparison mode lets the caller select up to two tasks for
+ * side-by-side diffing.
+ *
+ * @param filters - Currently applied filter criteria.
+ * @param updateFilters - Callback to partially update the active filters.
+ * @param resetFilters - Callback to reset all filters back to {@link DEFAULT_FILTERS}.
+ * @returns A {@link UseTaskHistoryResult} object with task lists, filter
+ *   controls, comparison selection state, and a `refetch` trigger.
+ */
 export function useTaskHistory(
   filters: TaskHistoryFilters,
   updateFilters: (next: Partial<TaskHistoryFilters>) => void,
   resetFilters: () => void
 ): UseTaskHistoryResult {
-  const [allTasks, setAllTasks] = useState<TaskResponse[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [selectedIds, setSelectedIds] = useState<[string | null, string | null]>([
-    null,
-    null,
-  ]);
-  // Cursor state for incremental loading
-  const [, setNextCursor] = useState<string | null>(null);
-  const [, setHasNextPage] = useState(false);
-
-  const fetchTasks = useCallback(async (cursor?: string | null) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const walletAddress =
-        localStorage.getItem('wallet_pubkey') ||
-        localStorage.getItem('walletAddress') ||
-        '';
-
-      if (!walletAddress) {
-        setAllTasks([]);
-        return;
-      }
-
-      // Build cursor-based query params
-      const qs = new URLSearchParams({ limit: '50' });
-      if (cursor) qs.set('cursor', cursor);
-      if (filters.status && filters.status !== 'all') qs.set('status', filters.status);
-
-      const url = `/api/wallets/${walletAddress}/tasks?${qs.toString()}`;
-
-      // Try v2 cursor envelope first, fall back to flat array
-      let fetchedTasks: TaskResponse[] = [];
-      let newCursor: string | null = null;
-      let morePages = false;
-
-      try {
-        type V2Envelope = { data: { items: TaskResponse[]; pagination: { nextCursor: string | null; hasNextPage: boolean } } };
-        const envelope = await apiClient.get<V2Envelope>(url);
-        if (envelope?.data?.items) {
-          fetchedTasks = envelope.data.items;
-          newCursor = envelope.data.pagination.nextCursor ?? null;
-          morePages = envelope.data.pagination.hasNextPage;
-        } else {
-          // Flat array response from v1 / wallet endpoint
-          fetchedTasks = Array.isArray(envelope) ? (envelope as unknown as TaskResponse[]) : [];
-        }
-      } catch {
-        // Fallback: fetch without cursor
-        const fallback = await apiClient.get<TaskResponse[]>(
-          `/api/wallets/${walletAddress}/tasks?limit=200`
-        );
-        fetchedTasks = Array.isArray(fallback) ? fallback : [];
-      }
-
-      setAllTasks((prev) => (cursor ? [...prev, ...fetchedTasks] : fetchedTasks));
-      setNextCursor(newCursor);
-      setHasNextPage(morePages);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load task history');
-    } finally {
-      setLoading(false);
-    }
-  }, [filters.status]);
-
-  useEffect(() => {
-    // Reset and fetch from the start whenever filters change
-    setAllTasks([]);
-    setNextCursor(null);
-    setHasNextPage(false);
-    fetchTasks(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filters.status]);
-
-  // Initial load (non-status filters are applied client-side)
-  useEffect(() => {
-    fetchTasks(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const refetch = useCallback(() => {
-    setAllTasks([]);
-    setNextCursor(null);
-    setHasNextPage(false);
-    fetchTasks(null);
-  }, [fetchTasks]);
+  const { publicKey } = useWallet();
+  const params = new URLSearchParams({ pageSize: '50' });
+  if (filters.status !== 'all') params.set('status', filters.status);
+  const { data, isLoading: loading, error: requestError, mutate } = useTasks(publicKey, params);
+  const error = !data && requestError ? requestError.message : null;
+  const [selectedIds, setSelectedIds] = useState<[string | null, string | null]>([null, null]);
+  const allTasks = useMemo(() => mergePendingTasks(data ?? []), [data]);
+  const refetch = useCallback(() => { void mutate().catch(() => undefined); }, [mutate]);
 
   // Derive filtered + zoomed list
   const filteredTasks = useMemo(() => {

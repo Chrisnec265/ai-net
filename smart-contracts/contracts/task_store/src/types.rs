@@ -1,4 +1,4 @@
-use soroban_sdk::{contracterror, contracttype, Address, Bytes, BytesN, Symbol, Vec};
+use soroban_sdk::{contracterror, contracttype, Address, Bytes, BytesN, String, Symbol, Vec};
 
 pub const DEFAULT_TTL_DAYS: u32 = 14;
 pub const MAX_TTL_DAYS: u32 = 30;
@@ -6,9 +6,15 @@ pub const MAX_COMPRESSED_DAG_BYTES: u32 = 4 * 1024;
 pub const LEDGERS_PER_DAY: u32 = 17_280;
 
 /// Schema version stamped on every task lifecycle event payload (see
-/// `docs/TASK_LIFECYCLE_EVENTS.md`). Bump only for a breaking payload
+/// `docs/TASK_STORE_EVENTS.md`). Bump only for a breaking payload
 /// change; additive fields do not require a bump.
 pub const TASK_LIFECYCLE_EVENT_VERSION: u32 = 1;
+
+/// Schema version stamped on every task configuration event payload
+/// (`CoordinatorSetEvent`, `OracleManagerSetEvent`, `ContractUpgradedEvent`).
+/// Bump only for a breaking payload change; additive fields do not require
+/// a bump.
+pub const TASK_CONFIG_EVENT_VERSION: u32 = 1;
 
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18,6 +24,40 @@ pub enum TaskStatus {
     Running = 1,
     Completed = 2,
     Failed = 3,
+    Verified = 4,
+    SLAViolated = 5,
+}
+
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SlaStatus {
+    Ok,
+    Violated,
+}
+
+#[contracttype]
+#[derive(Clone, Copy)]
+pub enum PenaltyReason {
+    SLABreach,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlaSettlement {
+    pub escrow_task: Symbol,
+    pub escrow_node: Symbol,
+    pub agent: Address,
+    pub agent_id: Symbol,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlaViolatedEvent {
+    pub task_id: BytesN<32>,
+    pub agent_id: Symbol,
+    pub deadline: u64,
+    Assigned = 4,
+    Verified = 5,
 }
 
 /// Stored state for a single task.
@@ -35,6 +75,8 @@ pub struct TaskMetadata {
     pub compressed_dag: Bytes,
     pub status: TaskStatus,
     pub created_at: u64,
+    /// Zero for tasks without an SLA.
+    pub sla_deadline: u64,
     pub expires_at: u64,
     /// Oracle-quoted price in stroops, stamped at creation time.
     /// `None` if no OracleManager is configured.
@@ -42,18 +84,46 @@ pub struct TaskMetadata {
     /// Asset pair used to fetch the quoted price (e.g. `XLM_USD`).
     /// `None` when `quoted_price_stroops` is `None`.
     pub price_pair: Option<Symbol>,
+    /// Task maximum budget.
+    pub max_budget: Option<i128>,
+    /// Task minimum acceptable reserve price.
+    pub reserve_price: Option<i128>,
+}
+
+/// Recorded outcome of on-chain weighted task assignment.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskAssignmentRecord {
+    pub winning_agent: Address,
+    pub selection_weights: Vec<u32>,
+    pub selection_seed: u32,
 }
 
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
+    /// Admin address — the only address permitted to call privileged admin functions.
     Admin,
+    /// Current contract version string.
     Version,
+    /// Per-task metadata keyed by task ID.
     Task(BytesN<32>),
-    /// Admin address — the only address permitted to call `set_oracle_manager`.
-    Admin,
     /// Optional OracleManager contract address used to resolve quoted prices.
     OracleManager,
+    /// Coordinator address — the only address permitted to call coordinator functions
+    /// such as `assign_task`, `release_funds`, and `fail_task`.
+    Coordinator,
+    /// Optional reputation contract address.
+    ReputationContract,
+    AuthRegistry,
+    /// Recorded weighted task assignment result.
+    TaskAssignment(BytesN<32>),
+    TaskCreator(BytesN<32>),
+    SlaSettlement(BytesN<32>),
+    PaymentEscrow,
+    TaskResult(BytesN<32>),
+    BatchRoot(Bytes),
+    VerifiedBatchTask(Bytes, Bytes),
 }
 
 /// Emitted exactly once per successful `store_task_metadata` call, under
@@ -102,12 +172,77 @@ pub struct TaskFinalizedEvent {
     pub finalized_at: u64,
 }
 
+/// Emitted when the admin upgrades the task store Wasm.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgradedEvent {
+    pub version: u32,
+    pub old_version: String,
+    pub new_version: String,
+    pub new_wasm_hash: BytesN<32>,
+    pub admin: Address,
+    pub ledger_sequence: u32,
+}
+
 /// Emitted when the admin sets a new OracleManager address.
 #[contracttype]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OracleManagerSetEvent {
+    /// Schema version of this event payload.
+    pub version: u32,
     /// The new OracleManager contract address; `None` means it was cleared.
     pub oracle_manager: Option<Address>,
+}
+
+/// Emitted when the admin sets or rotates the coordinator address.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CoordinatorSetEvent {
+    /// Schema version of this event payload.
+    pub version: u32,
+    /// The new coordinator address.
+    pub coordinator: Address,
+}
+
+/// Emitted after the admin upgrades the contract Wasm.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgradedEvent {
+    pub version: u32,
+    pub old_version: String,
+    pub new_version: String,
+    pub new_wasm_hash: BytesN<32>,
+    pub admin: Address,
+    pub ledger_sequence: u32,
+}
+
+/// Emitted when a task is assigned to an agent via weighted selection or direct assignment.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskAssignedEvent {
+    pub version: u32,
+    pub task_id: BytesN<32>,
+    pub agent: Address,
+    pub weight: u32,
+    pub seed: u32,
+    pub ledger: u32,
+}
+
+/// Per-task result metadata stored independently so existing TaskMetadata remains decodable.
+#[contracttype]
+#[derive(Clone)]
+pub(crate) struct TaskResult {
+    pub assignee: Address,
+    pub result_hash: Option<BytesN<32>>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResultVerifiedEvent {
+    pub version: u32,
+    pub task_id: BytesN<32>,
+    pub assignee: Address,
+    pub verified_at: u64,
 }
 
 #[contracterror]
@@ -127,4 +262,54 @@ pub enum Error {
     NotInitialized = 11,
     Unauthorized = 12,
     UpgradeFailed = 13,
+    OraclePriceUnavailable = 14,
+    MissingPricePair = 15,
+    /// No coordinator has been configured yet via `set_coordinator`.
+    CoordinatorNotSet = 16,
+    /// The coordinator cannot assign a task to itself.
+    SelfAssignmentNotAllowed = 17,
+    /// Task must be in `Completed` status before funds can be released.
+    TaskNotCompleted = 18,
+    /// Candidates list for assignment cannot be empty.
+    EmptyCandidates = 19,
+    TaskAlreadyResolved = 20,
+    InvalidSlaDeadline = 21,
+    SlaAlreadySet = 22,
+    SlaNotViolated = 23,
+    SlaSettlementMissing = 24,
+    SlaContractsNotConfigured = 25,
+    DeadlineExpired = 20,
+    ResultHashMismatch = 21,
+    ResultAlreadyCommitted = 22,
+    BatchSizeExceeded = 20,
+    InvalidMerkleProof = 21,
+    AlreadyVerified = 22,
+    InvalidBatchSize = 23,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchRootSubmitted {
+    pub batch_id: Bytes,
+    pub merkle_root: BytesN<32>,
+    pub task_count: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskVerifiedInBatch {
+    pub batch_id: Bytes,
+    pub task_id: Bytes,
+    pub result_hash: BytesN<32>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgradedEvent {
+    pub version: u32,
+    pub old_version: String,
+    pub new_version: String,
+    pub new_wasm_hash: BytesN<32>,
+    pub admin: Address,
+    pub ledger_sequence: u32,
 }

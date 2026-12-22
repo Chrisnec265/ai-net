@@ -8,6 +8,8 @@ export interface AccessTokenPayload {
   iat: number; // seconds
   exp: number; // seconds
   jti: string; // unique token identifier
+  type?: "access";
+  scope?: string | string[];
 }
 
 function base64UrlEncode(strOrBuffer: string | Buffer): string {
@@ -36,7 +38,7 @@ export class TokenService {
     sessionMaxTtlSeconds?: number;
   }) {
     this.jwtSecret = options?.jwtSecret ?? process.env.AUTH_JWT_SECRET ?? "ai-net-auth-secret";
-    this.accessTtlSeconds = options?.accessTtlSeconds ?? 900; // 15 mins
+    this.accessTtlSeconds = options?.accessTtlSeconds ?? 86_400;
     this.refreshTtlSeconds = options?.refreshTtlSeconds ?? 604800; // 7 days
     this.sessionMaxTtlSeconds = options?.sessionMaxTtlSeconds ?? 2592000; // 30 days
   }
@@ -49,9 +51,13 @@ export class TokenService {
     sessionId: string;
     familyId: string;
     deviceId: string;
+    type?: "access";
+    scope?: string | string[];
+    accessTokenTtlSeconds?: number;
   }): { token: string; expiresIn: number } {
     const now = Math.floor(Date.now() / 1000);
-    const exp = now + this.accessTtlSeconds;
+    const expiresIn = params.accessTokenTtlSeconds ?? this.accessTtlSeconds;
+    const exp = now + expiresIn;
     const jti = crypto.randomUUID();
 
     const header = { alg: "HS256", typ: "JWT" };
@@ -63,6 +69,8 @@ export class TokenService {
       iat: now,
       exp,
       jti,
+      ...(params.type ? { type: params.type } : {}),
+      ...(params.scope ? { scope: params.scope } : {}),
     };
 
     const encodedHeader = base64UrlEncode(JSON.stringify(header));
@@ -77,7 +85,7 @@ export class TokenService {
 
     return {
       token: `${dataToSign}.${encodedSignature}`,
-      expiresIn: this.accessTtlSeconds,
+      expiresIn,
     };
   }
 
@@ -117,8 +125,14 @@ export class TokenService {
       throw new Error("Malformed token payload");
     }
 
+    const header: unknown = JSON.parse(base64UrlDecode(encodedHeader));
+    if (!header || typeof header !== "object" || !("alg" in header) || header.alg !== "HS256") {
+      throw new Error("Unexpected JWT algorithm");
+    }
+
     const now = Math.floor(Date.now() / 1000);
-    if (payload.exp && payload.exp < now) {
+    if (!payload || typeof payload.sub !== "string" || !Number.isInteger(payload.iat) ||
+        !Number.isInteger(payload.exp) || payload.exp <= now) {
       throw new Error("Token expired");
     }
 

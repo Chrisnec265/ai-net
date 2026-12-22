@@ -3,6 +3,7 @@ import path from "path";
 import { createLogger } from "../utils/logger";
 import { migrateToLatest } from "./migrator";
 import { createPool, type SqlitePool } from "./pool";
+import { poolSettings } from "./poolConfig";
 
 const MIGRATIONS_DIR = path.join(__dirname, "migrations", "payments");
 
@@ -15,20 +16,28 @@ export interface PaymentRecord {
   status: PaymentStatus;
   amountStroops: bigint;
   txHash: string | null;
+  /** ISO-8601 timestamp at which the payment was first recorded. */
+  createdAt?: string;
 }
 
 const logger = createLogger({ component: "payment-db" });
 
 let _pool: SqlitePool | null = null;
 
+/** Register better-sqlite3's optional error hook; older builds lack `.on`. */
+function attachErrorHandler(db: Database.Database): void {
+  const handle = (db as unknown as {
+    on?: (event: string, fn: (error: Error) => void) => unknown;
+  }).on;
+  if (typeof handle !== "function") return;
+  handle.call(db, "error", (error: Error) => {
+    logger.error({ err: error }, "payment database error");
+  });
+}
+
 /** Create the payments schema. Runs once, on the pool's writer connection. */
 function applyPaymentSchema(db: Database.Database): void {
-  (db as unknown as { on: (event: string, fn: (error: Error) => void) => void }).on(
-    "error",
-    (error: Error) => {
-      logger.error({ err: error }, "payment database error");
-    },
-  );
+  attachErrorHandler(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS payments (
       taskId       TEXT NOT NULL,
@@ -48,16 +57,8 @@ export function getPaymentPool(dbPath?: string): SqlitePool {
     const filePath = dbPath ?? path.join(process.cwd(), "payments.db");
     _pool = createPool({
       filePath,
-      min: 1,
-      max: 4,
-      acquireTimeoutMs: 5_000,
+      ...poolSettings(),
       onCreate: (db) => {
-        (db as unknown as { on: (event: string, fn: (error: Error) => void) => void }).on(
-          "error",
-          (error: Error) => {
-            logger.error({ err: error }, "payment database error");
-          },
-        );
         applyPaymentSchema(db);
         migrateToLatest(db, MIGRATIONS_DIR);
       },
@@ -76,9 +77,10 @@ export function getDb(dbPath?: string): Database.Database {
   return getPaymentPool(dbPath).writer;
 }
 
-export function closeDb(): void {
-  void _pool?.close();
+export async function closeDb(): Promise<void> {
+  const closing = _pool?.close();
   _pool = null;
+  await closing;
 }
 
 /** The payments pool if one is open, else null. Used by the metrics endpoint. */
@@ -100,6 +102,7 @@ export function paymentDbHealthCheck(): boolean {
 export interface PaymentDb {
   insert(record: PaymentRecord): void;
   findByKey(taskId: string, nodeId: string): PaymentRecord | undefined;
+  findByTaskId(taskId: string): PaymentRecord[];
   updateStatus(taskId: string, nodeId: string, status: PaymentStatus, txHash: string): void;
   /** All payment records — used by payment reconciliation. */
   listAll(): PaymentRecord[];
@@ -108,14 +111,31 @@ export interface PaymentDb {
 export function createPaymentDb(db: Database.Database): PaymentDb {
   return {
     insert(record: PaymentRecord): void {
-      db.prepare(`
-        INSERT INTO payments (taskId, nodeId, balanceId, status, amountStroops, txHash)
-        VALUES (@taskId, @nodeId, @balanceId, @status, @amountStroops, @txHash)
-      `).run({
-        ...record,
-        amountStroops: record.amountStroops.toString(),
-        txHash: record.txHash,
-      });
+      const createdAt = record.createdAt ?? new Date().toISOString();
+      try {
+        db.prepare(`
+          INSERT INTO payments (taskId, nodeId, balanceId, status, amountStroops, txHash, "createdAt")
+          VALUES (@taskId, @nodeId, @balanceId, @status, @amountStroops, @txHash, @createdAt)
+        `).run({
+          ...record,
+          amountStroops: record.amountStroops.toString(),
+          txHash: record.txHash,
+          createdAt,
+        });
+      } catch (err: unknown) {
+        if ((err as { message?: string })?.message?.includes("has no column named createdAt")) {
+          db.prepare(`
+            INSERT INTO payments (taskId, nodeId, balanceId, status, amountStroops, txHash)
+            VALUES (@taskId, @nodeId, @balanceId, @status, @amountStroops, @txHash)
+          `).run({
+            ...record,
+            amountStroops: record.amountStroops.toString(),
+            txHash: record.txHash,
+          });
+        } else {
+          throw err;
+        }
+      }
     },
 
     findByKey(taskId: string, nodeId: string): PaymentRecord | undefined {
@@ -130,7 +150,23 @@ export function createPaymentDb(db: Database.Database): PaymentDb {
         status: row.status as PaymentStatus,
         amountStroops: BigInt(row.amountStroops as string),
         txHash: row.txHash as string | null,
+        createdAt: row.createdAt as string | undefined,
       };
+    },
+
+    findByTaskId(taskId: string): PaymentRecord[] {
+      const rows = db.prepare(
+        "SELECT * FROM payments WHERE taskId = ? ORDER BY nodeId ASC"
+      ).all(taskId) as Array<Record<string, unknown>>;
+      return rows.map((row) => ({
+        taskId: row.taskId as string,
+        nodeId: row.nodeId as string,
+        balanceId: row.balanceId as string,
+        status: row.status as PaymentStatus,
+        amountStroops: BigInt(row.amountStroops as string),
+        txHash: row.txHash as string | null,
+        createdAt: row.createdAt as string | undefined,
+      }));
     },
 
     updateStatus(taskId: string, nodeId: string, status: PaymentStatus, txHash: string): void {
@@ -148,7 +184,16 @@ export function createPaymentDb(db: Database.Database): PaymentDb {
         status: row.status as PaymentStatus,
         amountStroops: BigInt(row.amountStroops as string),
         txHash: row.txHash as string | null,
+        createdAt: row.createdAt as string | undefined,
       }));
     },
   };
+}
+
+export function getPaymentDb(dbPath?: string): PaymentDb {
+  return createPaymentDb(getDb(dbPath));
+}
+
+export function getPaymentStore(dbPath?: string): PaymentDb {
+  return createPaymentDb(getDb(dbPath));
 }

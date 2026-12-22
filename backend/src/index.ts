@@ -1,8 +1,15 @@
+import type { Server } from "node:http";
+import { beginShutdown, getDrainCounts, waitForDrain } from "./api/middleware/shutdownMiddleware";
+import { interruptRunningNodes } from "./coordinator";
 /**
  * ai-net backend server entry point.
  *
  * Initializes all agents and starts the HTTP/WebSocket server.
  */
+
+// OpenTelemetry SDK must be initialized before any other imports so that
+// auto-instrumentation patches Express, HTTP, and fs before they are loaded.
+import "./utils/tracing";
 
 import { createApp } from "./api/app";
 import { initializeAgents, globalAgentRegistry } from "./agents";
@@ -17,6 +24,9 @@ import { eventBus } from "./coordinator/eventBus";
 import { createDefaultReconciliationService } from "./services/reconciliation";
 import { createLogger } from "./utils/logger";
 import { redactedConfigSnapshot } from "./config";
+import { createTaskDb, getTaskDb, closeTaskDb } from "./db/tasks";
+import { TaskResultStorageService } from "./services/taskResultStorage";
+import { warmUpResultCache } from "./cache/warmUp";
 
 async function main() {
   const logger = createLogger({ module: "server" });
@@ -37,25 +47,12 @@ async function main() {
     const cleanupService = new AgentCleanupService();
     cleanupService.start();
 
+    const taskResultStorage = new TaskResultStorageService(createTaskDb(getTaskDb()));
+    taskResultStorage.startCleanup();
+
     // Start daily payment reconciliation
     const reconciliationService = createDefaultReconciliationService();
     reconciliationService.startDaily(config.RECONCILIATION_INTERVAL_MS);
-
-    // Start SQLite maintenance (WAL checkpoint, vacuum, backup)
-    const maintenanceService = new DbMaintenanceService(defaultMaintenanceDatabases(), {
-      intervalMs: config.DB_MAINTENANCE_INTERVAL_MS,
-      vacuumThreshold: config.DB_MAINTENANCE_VACUUM_THRESHOLD,
-      backupDir: config.DB_BACKUP_DIR,
-      backupRetentionCount: config.DB_BACKUP_RETENTION_COUNT,
-    });
-    maintenanceService.start();
-
-    // Start error-registry maintenance (expiry sweep + per-agent cap)
-    const errorRegistryMaintenance = new ErrorRegistryMaintenanceService({
-      intervalMs: config.ERROR_REGISTRY_MAINTENANCE_INTERVAL_MS,
-      capPerAgent: config.ERROR_REGISTRY_CAP_PER_AGENT,
-    });
-    errorRegistryMaintenance.start();
 
     // Create and start the server
     const { httpServer, close } = createApp({
@@ -66,32 +63,17 @@ async function main() {
 
     httpServer.listen(port, () => {
       logger.info({ port, env: config.NODE_ENV }, "server listening");
+      // Best-effort cache warm-up: pre-populate result cache from recent tasks
+      warmUpResultCache().catch(() => { /* logged inside warmUpResultCache */ });
     });
 
     // ── Graceful shutdown ──────────────────────────────────────────────────────
-    const shutdown = (signal: string) => {
-      logger.info({ signal }, "received shutdown signal");
-      const timeout = setTimeout(() => {
-        logger.error({ signal }, "forced shutdown after timeout");
-        process.exit(1);
-      }, 10_000);
-
-      cleanupService.stop();
-      reconciliationService.stop();
-      maintenanceService.stop();
-      errorRegistryMaintenance.stop();
-      globalAgentRegistry.shutdown();
-      stopAgentSync();
-
-      httpServer.close(() => {
-        clearTimeout(timeout);
-        logger.info({ signal }, "server closed");
-        process.exit(0);
-      });
-    };
-
-    process.on("SIGTERM", () => shutdown("SIGTERM"));
-    process.on("SIGINT", () => shutdown("SIGINT"));
+    setupGracefulShutdown(httpServer, close, config, {
+      cleanupService,
+      taskResultStorage,
+      reconciliationService,
+      globalAgentRegistry,
+    });
 
   } catch (error) {
     logger.error({ err: error }, "failed to start server");
@@ -101,25 +83,14 @@ async function main() {
 
 export interface GracefulShutdownExtras {
   cleanupService?: { stop(): void };
+  taskResultStorage?: { stopCleanup(): void };
   reconciliationService?: { stop(): void };
   globalAgentRegistry?: { shutdown(): void };
 }
 
-/**
- * SIGTERM/SIGINT handler: stop accepting new work, drain in-flight jobs and
- * the WebSocket stream, flush the event store, close every database
- * connection, then exit 0 — or force-exit 1 if any of that takes longer
- * than `config.GRACEFUL_SHUTDOWN_TIMEOUT` seconds.
- *
- * In-flight tasks are drained (via `closeApp`, which awaits the job
- * worker's stop()) rather than force-failed: anything still running when
- * the drain window elapses stays "active" in the job store and is resumed
- * by the next `JobWorker.start()` (`recoverIncompleteJobs()` resets it to
- * "pending" for retry) — see `docs/e2e-testing.md` and
- * `tests/shutdown.test.ts` for the restart-mid-stream scenario.
- */
+/** Stop intake, drain active work, then checkpoint and close persistent stores. */
 export function setupGracefulShutdown(
-  httpServer: any,
+  httpServer: Server,
   closeApp: (callback?: () => void) => void,
   config: { GRACEFUL_SHUTDOWN_TIMEOUT?: number },
   extras: GracefulShutdownExtras = {},
@@ -127,41 +98,50 @@ export function setupGracefulShutdown(
   const logger = createLogger({ module: "shutdown" });
   let isShuttingDown = false;
 
+  // Support SHUTDOWN_TIMEOUT_MS env var as override (in milliseconds)
+  const timeoutMs =
+    process.env.SHUTDOWN_TIMEOUT_MS !== undefined
+      ? parseInt(process.env.SHUTDOWN_TIMEOUT_MS, 10)
+      : (config.GRACEFUL_SHUTDOWN_TIMEOUT ?? 30) * 1000;
+
   const shutdown = async (signal: string) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
 
+    beginShutdown();
     logger.info({ signal }, "starting graceful shutdown sequence");
 
-    const timeoutDuration = (config.GRACEFUL_SHUTDOWN_TIMEOUT ?? 30) * 1000;
-    const forcedTimeout = setTimeout(() => {
-      logger.error({ signal, timeoutSeconds: timeoutDuration / 1000 }, "force-killing timed out shutdown");
-      process.exit(1);
-    }, timeoutDuration);
-
+    let timer: NodeJS.Timeout | undefined;
     try {
-      logger.info("closing http/ws server");
-      await new Promise<void>((resolve) => {
-        closeApp(() => {
-          logger.info("http/ws server closed");
-          resolve();
-        });
+      const httpClosed = new Promise<void>((resolve) => {
+        if (httpServer.listening) httpServer.close(() => resolve());
+        else resolve();
       });
+      const appClosed = new Promise<void>((resolve) => closeApp(resolve));
 
-      logger.info("stopping agent sync service");
       stopAgentSync();
       extras.cleanupService?.stop();
+      extras.taskResultStorage?.stopCleanup();
       extras.reconciliationService?.stop();
+
+      const timedOut = await Promise.race([
+        Promise.all([httpClosed, appClosed, waitForDrain()]).then(() => false),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(true), timeoutMs);
+        }),
+      ]);
+      if (timedOut) {
+        logger.warn({ signal, timeoutMs, ...getDrainCounts() }, "shutdown drain timed out");
+        httpServer.closeAllConnections?.();
+        try {
+          interruptRunningNodes();
+        } catch (err) {
+          logger.error({ err }, "failed to mark running DAG nodes interrupted");
+        }
+      }
       extras.globalAgentRegistry?.shutdown();
 
-      logger.info("failing running tasks");
-      try {
-        const taskDb = createTaskDb(getTaskDb());
-        taskDb.failRunningTasks();
-      } catch (err) {
-        logger.error({ err }, "failed to mark tasks as failed during shutdown");
-      }
-
+      // Phase 3: mark online agents offline so stale capacity is not advertised
       logger.info("marking online agents offline");
       try {
         const agentDb = createAgentDb(getAgentDb());
@@ -170,19 +150,31 @@ export function setupGracefulShutdown(
         logger.error({ err }, "failed to mark agents offline during shutdown");
       }
 
+      // Phase 4: flush event store
+      logger.info("flushing event store");
+      try {
+        eventBus.store.close();
+      } catch (err) {
+        logger.error({ err }, "failed to close event store during shutdown");
+      }
+
+      // Phase 5: close all database connections
       logger.info("closing database connections");
-      closeDb();
-      closeAgentDb();
-      closeTaskDb();
+      await Promise.allSettled([closeDb(), closeAgentDb(), closeTaskDb()]).then((results) => {
+        for (const result of results) {
+          if (result.status === "rejected") logger.error({ err: result.reason }, "failed to close database pool");
+        }
+      });
       closeJobDb();
       closeAuthDb();
 
       logger.info({ signal }, "graceful shutdown complete");
-      clearTimeout(forcedTimeout);
-      process.exit(0);
+      process.exit(timedOut ? 1 : 0);
     } catch (error) {
       logger.error({ err: error }, "error during graceful shutdown");
       process.exit(1);
+    } finally {
+      clearTimeout(timer);
     }
   };
 

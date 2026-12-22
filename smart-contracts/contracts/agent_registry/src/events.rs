@@ -32,7 +32,9 @@
 //! | `unfreeze_agent`    | `unfreeze`         | `agent_id`                                               |
 //! | `update_pricing`    | `price_upd`        | `(agent_id, new_price)`                                  |
 
-use soroban_sdk::{contracttype, Address, BytesN, String, Symbol};
+use soroban_sdk::{contracttype, Address, BytesN, String, Symbol, Vec};
+
+use crate::types::{AnomalyKind, TargetChain};
 
 // ─── Legacy structs (kept for ABI compatibility) ──────────────────────────────
 
@@ -547,4 +549,26 @@ pub struct AnomalyDetectedEvent {
     /// Observed value: the operation count for a rate anomaly, the amount in
     /// stroops for a high-value one, and zero for a first-seen caller.
     pub observed: i128,
+}
+
+// ─── Reputation events (issue #191) ──────────────────────────────────────────
+
+/// Data payload for `(registry, rep_upd)`.
+///
+/// Published every time an agent's reputation score is updated via
+/// `update_reputation`. Indexers can stream this event to power real-time
+/// leaderboard updates and agent quality dashboards.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReputationUpdatedEvent {
+    /// Agent whose reputation changed.
+    pub agent_id: Address,
+    /// Score before this update.
+    pub old_score: u32,
+    /// Score after this update.
+    pub new_score: u32,
+    /// Cumulative successful task count after this update.
+    pub tasks_completed: u32,
+    /// Cumulative failed task count after this update.
+    pub tasks_failed: u32,
 }

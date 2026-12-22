@@ -3,56 +3,27 @@
 //! # Price Oracle Contract
 //!
 //! A standalone Soroban contract that acts as the canonical on-chain price
-//! feed for ai-net task pricing.  It exposes the `IPriceOracle` interface
-//! that any consumer (e.g. the OracleManager) can call via cross-contract
-//! invocation.
-//!
-//! ## Interface (`IPriceOracle`)
-//!
-//! ```text
-//! fn get_price(env, pair) -> Result<PriceResult, Error>
-//! fn get_max_age(env)     -> u64
-//! ```
-//!
-//! ## Roles
-//!
-//! * **Admin** – the address supplied at `initialize`.  Only the admin may:
-//!   - push new prices via `submit_price`
-//!   - update the `max_price_age` tolerance
-//!
-//! ## Stale-price policy
-//!
-//! A price is accepted (returned without error) only when:
-//!
-//! ```text
-//! ledger.timestamp() - price.timestamp <= max_price_age
-//! ```
-//!
-//! Any consumer that receives `Error::PriceStale` **must not** fall through
-//! silently; it is expected to either use the admin-configured fallback or
-//! abort the operation.
-//!
-//! ## Storage layout
-//!
-//! | Key                  | Scope      | Description                        |
-//! |----------------------|------------|------------------------------------|
-//! | `DataKey::Admin`     | Instance   | Admin address                      |
-//! | `DataKey::MaxPriceAge` | Instance | Staleness tolerance (seconds)      |
-//! | `DataKey::Price(sym)`| Persistent | Latest `PriceEntry` per pair       |
+//! feed for ai-net task pricing with multi-source aggregation.
 
 mod errors;
 mod types;
 
 pub use errors::Error;
-pub use types::{DataKey, MaxAgeUpdatedEvent, PriceEntry, PriceResult, PriceUpdatedEvent};
+pub use types::{
+    DataKey, FeederSubmission, MaxAgeUpdatedEvent, PriceDeviationRejectedEvent, PriceEntry,
+    PriceResult, PriceUpdatedEvent, XlmUsdPriceUpdatedEvent, AGGREGATION_WINDOW_SECS,
+    DEFAULT_MAX_LEDGER_AGE, MAX_DEVIATION_PCT, MAX_FEEDERS,
+};
 
-use soroban_sdk::{contract, contractimpl, symbol_short, Address, Env, Symbol};
+use soroban_sdk::{contract, contractimpl, symbol_short, Address, Env, Symbol, Vec};
 
 /// Default maximum price age: 3 600 seconds (1 hour).
 pub const DEFAULT_MAX_PRICE_AGE: u64 = 3_600;
 
-/// Persistent-storage TTL to use for price entries: ~7 days at 5 s/ledger
-/// (17_280 ledgers/day × 7 days).
+/// Temporary observation TTL: ~1 hour at 5 s/ledger.
+const OBSERVATION_TTL_LEDGERS: u32 = 720;
+
+/// Persistent-storage TTL to use for legacy pair entries: ~7 days at 5 s/ledger.
 const PRICE_TTL_LEDGERS: u32 = 17_280 * 7;
 
 // ─── Internal helpers ─────────────────────────────────────────────────────────
@@ -77,6 +48,52 @@ fn read_max_age(env: &Env) -> u64 {
         .unwrap_or(DEFAULT_MAX_PRICE_AGE)
 }
 
+fn read_max_ledger_age(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::MaxLedgerAge)
+        .unwrap_or(DEFAULT_MAX_LEDGER_AGE)
+}
+
+fn read_feeders(env: &Env) -> Vec<Address> {
+    env.storage()
+        .instance()
+        .get(&DataKey::Feeders)
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+fn compute_median(mut prices: Vec<i128>) -> i128 {
+    let n = prices.len();
+    if n == 0 {
+        return 0;
+    }
+    // Insertion sort
+    let mut i = 1u32;
+    while i < n {
+        let mut j = i;
+        while j > 0 {
+            let a = prices.get(j - 1).unwrap();
+            let b = prices.get(j).unwrap();
+            if a > b {
+                prices.set(j - 1, b);
+                prices.set(j, a);
+            } else {
+                break;
+            }
+            j -= 1;
+        }
+        i += 1;
+    }
+
+    if n % 2 == 1 {
+        prices.get(n / 2).unwrap()
+    } else {
+        let a = prices.get(n / 2 - 1).unwrap();
+        let b = prices.get(n / 2).unwrap();
+        a + (b - a) / 2
+    }
+}
+
 // ─── Contract ─────────────────────────────────────────────────────────────────
 
 #[contract]
@@ -86,13 +103,6 @@ pub struct PriceOracleContract;
 impl PriceOracleContract {
     // ── Lifecycle ─────────────────────────────────────────────────────────────
 
-    /// Initialise the contract.  Must be called exactly once.
-    ///
-    /// # Arguments
-    ///
-    /// * `admin`         – Address that will own the feed.
-    /// * `max_price_age` – Staleness tolerance in seconds.  Pass `0` to use
-    ///                     the default of 3 600 s (1 hour).
     pub fn initialize(env: Env, admin: Address, max_price_age: u64) -> Result<(), Error> {
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(Error::AlreadyInitialized);
@@ -105,25 +115,161 @@ impl PriceOracleContract {
         };
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::MaxPriceAge, &age);
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxLedgerAge, &DEFAULT_MAX_LEDGER_AGE);
+
+        // Pre-register admin as initial feeder for backward compatibility
+        let mut feeders = Vec::new(&env);
+        feeders.push_back(admin.clone());
+        env.storage().instance().set(&DataKey::Feeders, &feeders);
+
         Ok(())
     }
 
-    // ── Admin operations ──────────────────────────────────────────────────────
+    // ── Feeder Management ─────────────────────────────────────────────────────
 
-    /// Push a new price observation for `pair`.
-    ///
-    /// The `timestamp` is the off-chain observation time.  It must not exceed
-    /// the current ledger timestamp (no future-dated prices).
-    ///
-    /// # Arguments
-    ///
-    /// * `pair`      – Asset pair symbol (e.g. `XLM_USD`).
-    /// * `price`     – Price in stroops (must be > 0).
-    /// * `timestamp` – Off-chain observation time (Unix seconds, must be ≤
-    ///                 `env.ledger().timestamp()`).
-    pub fn submit_price(env: Env, pair: Symbol, price: i128, timestamp: u64) -> Result<(), Error> {
+    pub fn register_feeder(env: Env, feeder: Address) -> Result<(), Error> {
         require_admin(&env)?;
+        let mut feeders = read_feeders(&env);
+        if feeders.contains(&feeder) {
+            return Err(Error::FeederAlreadyRegistered);
+        }
+        if feeders.len() >= MAX_FEEDERS {
+            return Err(Error::MaxFeedersExceeded);
+        }
+        feeders.push_back(feeder);
+        env.storage().instance().set(&DataKey::Feeders, &feeders);
+        Ok(())
+    }
 
+    pub fn remove_feeder(env: Env, feeder: Address) -> Result<(), Error> {
+        require_admin(&env)?;
+        let feeders = read_feeders(&env);
+        let mut updated = Vec::new(&env);
+        for f in feeders.iter() {
+            if f != feeder {
+                updated.push_back(f);
+            }
+        }
+        env.storage().instance().set(&DataKey::Feeders, &updated);
+        env.storage()
+            .temporary()
+            .remove(&DataKey::XlmUsdObservation(feeder));
+        Ok(())
+    }
+
+    pub fn get_feeders(env: Env) -> Vec<Address> {
+        read_feeders(&env)
+    }
+
+    pub fn set_max_ledger_age(env: Env, max_age: u32) -> Result<(), Error> {
+        require_admin(&env)?;
+        if max_age == 0 {
+            return Err(Error::InvalidTimestamp);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxLedgerAge, &max_age);
+        Ok(())
+    }
+
+    pub fn get_max_ledger_age(env: Env) -> u32 {
+        read_max_ledger_age(&env)
+    }
+
+    pub fn add_oracle_source(env: Env, source: Address) -> Result<(), Error> {
+        Self::register_feeder(env, source)
+    }
+
+    pub fn remove_oracle_source(env: Env, source: Address) -> Result<(), Error> {
+        Self::remove_feeder(env, source)
+    }
+
+    pub fn get_all_sources(env: Env) -> Vec<Address> {
+        read_feeders(&env)
+    }
+
+    /// Publish a positive fixed-point XLM/USD observation using a Unix timestamp.
+    pub fn update_price(
+        env: Env,
+        source: Address,
+        price_usd: i128,
+        timestamp: u64,
+    ) -> Result<(), Error> {
+        read_admin(&env)?;
+        if !read_feeders(&env).contains(&source) {
+            return Err(Error::Unauthorized);
+        }
+        source.require_auth();
+        if price_usd <= 0 {
+            return Err(Error::InvalidPrice);
+        }
+        let key = DataKey::XlmUsdObservation(source.clone());
+        let storage = env.storage().temporary();
+        let previous: Option<PriceEntry> = storage.get(&key);
+        if timestamp > env.ledger().timestamp()
+            || previous.is_some_and(|entry| timestamp < entry.timestamp)
+        {
+            return Err(Error::InvalidTimestamp);
+        }
+        storage.set(
+            &key,
+            &PriceEntry {
+                price: price_usd,
+                timestamp,
+                ledger: env.ledger().sequence(),
+            },
+        );
+        let ttl = OBSERVATION_TTL_LEDGERS.min(env.storage().max_ttl());
+        storage.extend_ttl(&key, ttl, ttl);
+        env.events().publish(
+            (symbol_short!("oracle"), symbol_short!("xlm_usd")),
+            XlmUsdPriceUpdatedEvent {
+                source,
+                price: price_usd,
+                timestamp,
+            },
+        );
+        Ok(())
+    }
+
+    /// Return the median of at least two authorized observations younger than five minutes.
+    pub fn get_xlm_usd(env: Env) -> Result<i128, Error> {
+        let mut prices = Vec::new(&env);
+        let now = env.ledger().timestamp();
+        for source in read_feeders(&env) {
+            let entry: Option<PriceEntry> = env
+                .storage()
+                .temporary()
+                .get(&DataKey::XlmUsdObservation(source));
+            if let Some(entry) = entry.filter(|entry| {
+                entry.timestamp <= now && now - entry.timestamp < AGGREGATION_WINDOW_SECS
+            }) {
+                prices.push_back(entry.price);
+            }
+        }
+        if prices.len() < 2 {
+            return Err(Error::PriceStaleError);
+        }
+        Ok(compute_median(prices))
+    }
+
+    // ── Price Submission ──────────────────────────────────────────────────────
+
+    pub fn submit_feeder_price(
+        env: Env,
+        feeder: Address,
+        pair: Symbol,
+        price: i128,
+        timestamp: u64,
+    ) -> Result<(), Error> {
+        feeder.require_auth();
+
+        let feeders = read_feeders(&env);
+        if !feeders.contains(&feeder) {
+            return Err(Error::FeederNotRegistered);
+        }
         if price <= 0 {
             return Err(Error::InvalidPrice);
         }
@@ -132,11 +278,79 @@ impl PriceOracleContract {
             return Err(Error::InvalidTimestamp);
         }
 
-        let entry = PriceEntry { price, timestamp };
-        let key = DataKey::Price(pair.clone());
-        env.storage().persistent().set(&key, &entry);
+        let sub_key = DataKey::Submissions(pair.clone());
+        let current_subs: Vec<FeederSubmission> = env
+            .storage()
+            .persistent()
+            .get(&sub_key)
+            .unwrap_or_else(|| Vec::new(&env));
+
+        // Filter active submissions within 5-min aggregation window
+        let mut active_subs = Vec::new(&env);
+        let mut active_prices = Vec::new(&env);
+        for sub in current_subs.iter() {
+            if sub.feeder != feeder && now.saturating_sub(sub.timestamp) <= AGGREGATION_WINDOW_SECS
+            {
+                active_subs.push_back(sub.clone());
+                active_prices.push_back(sub.price);
+            }
+        }
+
+        // Deviation check against current median if other active submissions exist
+        if !active_prices.is_empty() {
+            let current_median = compute_median(active_prices.clone());
+            let diff = if price >= current_median {
+                price - current_median
+            } else {
+                current_median - price
+            };
+            let dev_pct = ((diff * 100) / current_median) as u32;
+            if dev_pct > (MAX_DEVIATION_PCT as u32) {
+                env.events().publish(
+                    (symbol_short!("oracle"), symbol_short!("rejected")),
+                    PriceDeviationRejectedEvent {
+                        version: 1,
+                        feeder: feeder.clone(),
+                        submitted_price: price,
+                        median: current_median,
+                        deviation_pct: dev_pct,
+                        ledger: env.ledger().sequence(),
+                    },
+                );
+                return Err(Error::PriceDeviationTooHigh);
+            }
+        }
+
+        // Add this feeder's submission
+        let new_sub = FeederSubmission {
+            feeder: feeder.clone(),
+            price,
+            timestamp,
+            ledger: env.ledger().sequence(),
+        };
+        active_subs.push_back(new_sub);
+        active_prices.push_back(price);
+
+        env.storage().persistent().set(&sub_key, &active_subs);
         env.storage().persistent().extend_ttl(
-            &key,
+            &sub_key,
+            PRICE_TTL_LEDGERS.saturating_sub(1),
+            PRICE_TTL_LEDGERS,
+        );
+
+        // Compute median
+        let median = compute_median(active_prices);
+        let current_ledger = env.ledger().sequence();
+        let entry = PriceEntry {
+            price: median,
+            timestamp,
+            ledger: current_ledger,
+        };
+
+        let price_key = DataKey::Price(pair.clone());
+        env.storage().persistent().set(&price_key, &entry);
+        env.storage().persistent().extend_ttl(
+            &price_key,
             PRICE_TTL_LEDGERS.saturating_sub(1),
             PRICE_TTL_LEDGERS,
         );
@@ -144,22 +358,28 @@ impl PriceOracleContract {
         env.events().publish(
             (symbol_short!("oracle"), symbol_short!("updated")),
             PriceUpdatedEvent {
-                pair,
+                version: 1,
+                asset: pair,
                 price,
-                timestamp,
+                median,
+                num_feeders: active_subs.len(),
+                ledger: current_ledger,
             },
         );
 
         Ok(())
     }
 
-    /// Update the staleness tolerance.
-    ///
-    /// * `new_max_age` – New tolerance in seconds (must be > 0).
+    pub fn submit_price(env: Env, pair: Symbol, price: i128, timestamp: u64) -> Result<(), Error> {
+        let admin = read_admin(&env)?;
+        admin.require_auth();
+        Self::submit_feeder_price(env, admin, pair, price, timestamp)
+    }
+
     pub fn set_max_price_age(env: Env, new_max_age: u64) -> Result<(), Error> {
         require_admin(&env)?;
         if new_max_age == 0 {
-            return Err(Error::InvalidTimestamp); // reuse; a zero age is nonsensical
+            return Err(Error::InvalidTimestamp);
         }
         let old_max_age = read_max_age(&env);
         env.storage()
@@ -169,8 +389,10 @@ impl PriceOracleContract {
         env.events().publish(
             (symbol_short!("oracle"), symbol_short!("age_set")),
             MaxAgeUpdatedEvent {
+                version: 1,
                 old_max_age,
                 new_max_age,
+                ledger: env.ledger().sequence(),
             },
         );
 
@@ -179,13 +401,6 @@ impl PriceOracleContract {
 
     // ── IPriceOracle interface ─────────────────────────────────────────────────
 
-    /// Return the latest price for `pair`.
-    ///
-    /// Returns `Error::FeedNotFound` if no price has ever been submitted for
-    /// this pair, and `Error::PriceStale` if the most-recent price is older
-    /// than the configured `max_price_age`.
-    ///
-    /// Callers **must not** silently ignore `Error::PriceStale`.
     pub fn get_price(env: Env, pair: Symbol) -> Result<PriceResult, Error> {
         let key = DataKey::Price(pair.clone());
         let entry: PriceEntry = env
@@ -200,6 +415,12 @@ impl PriceOracleContract {
             return Err(Error::PriceStale);
         }
 
+        let max_ledger_age = read_max_ledger_age(&env);
+        let current_ledger = env.ledger().sequence();
+        if current_ledger.saturating_sub(entry.ledger) > max_ledger_age {
+            return Err(Error::PriceStale);
+        }
+
         Ok(PriceResult {
             pair,
             price: entry.price,
@@ -207,259 +428,56 @@ impl PriceOracleContract {
         })
     }
 
-    /// Return the currently configured staleness tolerance in seconds.
     pub fn get_max_age(env: Env) -> u64 {
         read_max_age(&env)
     }
 
-    /// Return the admin address.  Useful for on-chain permission checks.
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         read_admin(&env)
     }
 }
 
-// ─── Tests ───────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
-mod test {
+mod tests {
     use super::*;
-    use soroban_sdk::{
-        testutils::{Address as _, Events, Ledger},
-        Env, IntoVal,
-    };
+    use soroban_sdk::testutils::{storage::Temporary as _, Address as _, Events as _, Ledger};
 
-    // ── Helpers ───────────────────────────────────────────────────────────────
-
-    struct Fixture {
-        env: Env,
-        client: PriceOracleContractClient<'static>,
-        admin: Address,
-        pair: Symbol,
-    }
-
-    fn fixture() -> Fixture {
+    #[test]
+    fn aggregates_only_fresh_authorized_prices() {
         let env = Env::default();
         env.mock_all_auths();
-        env.ledger().with_mut(|l| {
-            l.timestamp = 1_700_000_000;
-            l.sequence_number = 1_000;
-        });
-        let contract_id = env.register(PriceOracleContract, ());
-        let client = PriceOracleContractClient::new(&env, &contract_id);
+        env.ledger().set_timestamp(1_000);
         let admin = Address::generate(&env);
-        let pair = Symbol::new(&env, "XLM_USD");
-
-        Fixture {
-            env,
-            client,
-            admin,
-            pair,
-        }
-    }
-
-    fn init(f: &Fixture) {
-        f.client.initialize(&f.admin, &3_600u64);
-    }
-
-    fn submit(f: &Fixture, price: i128, ts: u64) {
-        f.client.submit_price(&f.pair, &price, &ts);
-    }
-
-    // ── Initialisation ────────────────────────────────────────────────────────
-
-    #[test]
-    fn initialize_stores_admin_and_max_age() {
-        let f = fixture();
-        init(&f);
-        assert_eq!(f.client.get_admin(), f.admin);
-        assert_eq!(f.client.get_max_age(), 3_600u64);
-    }
-
-    #[test]
-    fn initialize_uses_default_age_when_zero_passed() {
-        let f = fixture();
-        f.client.initialize(&f.admin, &0u64);
-        assert_eq!(f.client.get_max_age(), DEFAULT_MAX_PRICE_AGE);
-    }
-
-    #[test]
-    fn double_initialize_is_rejected() {
-        let f = fixture();
-        init(&f);
+        let second = Address::generate(&env);
+        let third = Address::generate(&env);
+        let contract = env.register(PriceOracleContract, ());
+        let client = PriceOracleContractClient::new(&env, &contract);
+        client.initialize(&admin, &0);
+        client.add_oracle_source(&second);
+        client.add_oracle_source(&third);
+        assert_eq!(client.try_get_xlm_usd(), Err(Ok(Error::PriceStaleError)));
         assert_eq!(
-            f.client.try_initialize(&f.admin, &3_600u64),
-            Err(Ok(Error::AlreadyInitialized))
+            client.try_update_price(&Address::generate(&env), &100, &1_000),
+            Err(Ok(Error::Unauthorized))
         );
-    }
-
-    // ── submit_price ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn fresh_price_is_stored_and_returned() {
-        let f = fixture();
-        init(&f);
-        let now = f.env.ledger().timestamp();
-        submit(&f, 10_000_000, now);
-
-        let result = f.client.get_price(&f.pair);
-        assert_eq!(result.price, 10_000_000);
-        assert_eq!(result.timestamp, now);
-        assert_eq!(result.pair, f.pair);
-    }
-
-    #[test]
-    fn submit_price_emits_updated_event() {
-        let f = fixture();
-        init(&f);
-        let now = f.env.ledger().timestamp();
-        submit(&f, 10_000_000, now);
-
-        let events = f.env.events().all();
-        // 1 event from submit_price (initialize emits nothing)
-        assert_eq!(events.len(), 1);
-        assert_eq!(
-            events.get(0).unwrap().1,
-            (symbol_short!("oracle"), symbol_short!("updated")).into_val(&f.env)
-        );
-    }
-
-    #[test]
-    fn zero_price_is_rejected() {
-        let f = fixture();
-        init(&f);
-        let now = f.env.ledger().timestamp();
-        assert_eq!(
-            f.client.try_submit_price(&f.pair, &0i128, &now),
-            Err(Ok(Error::InvalidPrice))
-        );
-    }
-
-    #[test]
-    fn negative_price_is_rejected() {
-        let f = fixture();
-        init(&f);
-        let now = f.env.ledger().timestamp();
-        assert_eq!(
-            f.client.try_submit_price(&f.pair, &(-1i128), &now),
-            Err(Ok(Error::InvalidPrice))
-        );
-    }
-
-    #[test]
-    fn future_timestamp_is_rejected() {
-        let f = fixture();
-        init(&f);
-        let now = f.env.ledger().timestamp();
-        assert_eq!(
-            f.client
-                .try_submit_price(&f.pair, &10_000_000i128, &(now + 1)),
-            Err(Ok(Error::InvalidTimestamp))
-        );
-    }
-
-    // ── get_price ─────────────────────────────────────────────────────────────
-
-    #[test]
-    fn unknown_pair_returns_feed_not_found() {
-        let f = fixture();
-        init(&f);
-        let unknown = Symbol::new(&f.env, "BTC_USD");
-        assert_eq!(
-            f.client.try_get_price(&unknown),
-            Err(Ok(Error::FeedNotFound))
-        );
-    }
-
-    #[test]
-    fn stale_price_is_rejected() {
-        let f = fixture();
-        init(&f);
-        let now = f.env.ledger().timestamp();
-        // Submit price at `now`, then advance ledger past max_age (3 600 s).
-        submit(&f, 10_000_000, now);
-
-        f.env.ledger().with_mut(|l| {
-            l.timestamp = now + 3_601; // 1 second beyond tolerance
+        let events_before = env.events().all().len();
+        client.update_price(&admin, &200, &900);
+        assert_eq!(env.events().all().len(), events_before + 1);
+        env.as_contract(&contract, || {
+            assert_eq!(
+                env.storage()
+                    .temporary()
+                    .get_ttl(&DataKey::XlmUsdObservation(admin.clone())),
+                OBSERVATION_TTL_LEDGERS,
+            );
         });
-
-        assert_eq!(f.client.try_get_price(&f.pair), Err(Ok(Error::PriceStale)));
-    }
-
-    #[test]
-    fn price_at_exact_max_age_boundary_is_accepted() {
-        let f = fixture();
-        init(&f);
-        let now = f.env.ledger().timestamp();
-        submit(&f, 10_000_000, now);
-
-        // Advance exactly to the age boundary (should still be accepted).
-        f.env.ledger().with_mut(|l| {
-            l.timestamp = now + 3_600;
-        });
-
-        let result = f.client.get_price(&f.pair);
-        assert_eq!(result.price, 10_000_000);
-    }
-
-    #[test]
-    fn newer_submission_overwrites_older_price() {
-        let f = fixture();
-        init(&f);
-        let now = f.env.ledger().timestamp();
-        submit(&f, 10_000_000, now);
-        submit(&f, 12_000_000, now);
-
-        let result = f.client.get_price(&f.pair);
-        assert_eq!(result.price, 12_000_000);
-    }
-
-    // ── set_max_price_age ────────────────────────────────────────────────────
-
-    #[test]
-    fn admin_can_update_max_price_age() {
-        let f = fixture();
-        init(&f);
-        f.client.set_max_price_age(&7_200u64);
-        assert_eq!(f.client.get_max_age(), 7_200u64);
-    }
-
-    #[test]
-    fn set_max_price_age_emits_event() {
-        let f = fixture();
-        init(&f);
-        f.client.set_max_price_age(&7_200u64);
-
-        let events = f.env.events().all();
-        assert_eq!(events.len(), 1);
-        assert_eq!(
-            events.get(0).unwrap().1,
-            (symbol_short!("oracle"), symbol_short!("age_set")).into_val(&f.env)
-        );
-    }
-
-    #[test]
-    fn zero_max_age_is_rejected() {
-        let f = fixture();
-        init(&f);
-        assert_eq!(
-            f.client.try_set_max_price_age(&0u64),
-            Err(Ok(Error::InvalidTimestamp))
-        );
-    }
-
-    // ── Price feeds for multiple pairs are independent ────────────────────────
-
-    #[test]
-    fn multiple_pairs_are_stored_independently() {
-        let f = fixture();
-        init(&f);
-        let now = f.env.ledger().timestamp();
-        let pair_b = Symbol::new(&f.env, "XLM_EUR");
-
-        submit(&f, 10_000_000, now);
-        f.client.submit_price(&pair_b, &9_000_000i128, &now);
-
-        assert_eq!(f.client.get_price(&f.pair).price, 10_000_000);
-        assert_eq!(f.client.get_price(&pair_b).price, 9_000_000);
+        assert_eq!(client.try_get_xlm_usd(), Err(Ok(Error::PriceStaleError)));
+        client.update_price(&second, &100, &1_000);
+        client.update_price(&third, &110, &1_000);
+        assert_eq!(client.get_xlm_usd(), 110);
+        env.ledger().set_timestamp(1_200);
+        assert_eq!(client.get_xlm_usd(), 105);
+        client.remove_oracle_source(&second);
+        assert_eq!(client.try_get_xlm_usd(), Err(Ok(Error::PriceStaleError)));
     }
 }

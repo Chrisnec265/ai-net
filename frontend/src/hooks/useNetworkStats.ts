@@ -1,7 +1,7 @@
 // src/hooks/useNetworkStats.ts
-import { useEffect, useState, useCallback } from 'react';
-import { getStats } from '../services/api';
-import type { TimePoint } from '../types/api';
+import { useCallback, useEffect, useState } from "react";
+import { useStats } from "./useStats";
+import type { TimePoint } from "../types/api";
 
 export interface NetworkStats {
   totalAgents: number;
@@ -10,32 +10,45 @@ export interface NetworkStats {
   uptimePercent: number;
   tasksLast24h?: TimePoint[];
   xlmLast24h?: TimePoint[];
+  tasksLast7d?: TimePoint[];
+  xlmLast7d?: TimePoint[];
+  activeTasks?: number;
 }
 
-export const useNetworkStats = () => {
-  const [data, setData] = useState<NetworkStats | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<Error | null>(null);
+export interface UseNetworkStatsReturn {
+  data: NetworkStats | null;
+  loading: boolean;
+  error: Error | null;
+  isStale: boolean;
+  lastUpdated: Date | null;
+  refetch: () => Promise<void>;
+}
 
-  const fetch = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await getStats();
-      setData(res);
-      setError(null);
-    } catch (e) {
-      setError(e as Error);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+const STALE_THRESHOLD_MS = 65_000;
 
+export const useNetworkStats = (): UseNetworkStatsReturn => {
+  const { data: sample, isLoading: loading, error, mutate } = useStats();
+  const [stale, setStale] = useState(false);
   useEffect(() => {
-    fetch();
-    const onFocus = () => fetch();
-    window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, [fetch]);
+    if (!sample) return;
+    const delay = STALE_THRESHOLD_MS - (Date.now() - sample.fetchedAt);
+    setStale(delay <= 0);
+    if (delay > 0) {
+      const timer = window.setTimeout(() => setStale(true), delay);
+      return () => window.clearTimeout(timer);
+    }
+  }, [sample]);
 
-  return { data, loading, error };
+  const refetch = useCallback(async () => {
+    await mutate().catch(() => undefined);
+  }, [mutate]);
+
+  return {
+    data: sample?.data ?? null,
+    loading,
+    error: sample ? null : error ?? null,
+    isStale: Boolean(sample && (stale || error)),
+    lastUpdated: sample ? new Date(sample.fetchedAt) : null,
+    refetch,
+  };
 };

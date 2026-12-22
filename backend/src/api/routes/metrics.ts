@@ -9,6 +9,10 @@
 
 import { Router, Request, Response, NextFunction } from "express";
 import { metricsService, MetricsService } from "../../services/metrics";
+import { register } from "../../utils/metrics";
+import { emptyBodySchema } from "../../schemas/common";
+import { validate } from "../middleware/validate";
+import { register } from "../../utils/metrics";
 
 export interface MetricsRouterOptions {
   service?: MetricsService;
@@ -30,15 +34,29 @@ export function createMetricsRouter(options: MetricsRouterOptions = {}): Router 
    *       200:
    *         description: Prometheus metric families
    *         content:
-   *           text/plain:
+   *           text/plain; version=0.0.4:
    *             schema:
    *               type: string
    */
   router.get("/", async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const output = await service.exportPrometheusMetrics();
+      const promMetrics = await register.metrics();
+      let serviceMetrics = "";
+      try {
+        serviceMetrics = await service.exportPrometheusMetrics();
+      } catch {
+        // service metrics optional fallback
+      }
+
+      const combined = [serviceMetrics, promMetrics].filter(Boolean).join("\n");
+      res.setHeader("Content-Type", "text/plain; version=0.0.4");
+      res.status(200).send(combined);
+      const [serviceOutput, promClientOutput] = await Promise.all([
+        service.exportPrometheusMetrics(),
+        register.metrics(),
+      ]);
       res.setHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
-      res.status(200).send(output);
+      res.status(200).send(`${serviceOutput}\n${promClientOutput}`);
     } catch (err) {
       next(err);
     }
@@ -68,7 +86,7 @@ export function createMetricsRouter(options: MetricsRouterOptions = {}): Router 
   /**
    * Safe metrics reset.
    */
-  router.post("/reset", (_req: Request, res: Response): void => {
+  router.post("/reset", validate(emptyBodySchema), (_req: Request, res: Response): void => {
     service.resetPrometheusMetrics();
     res.status(200).json({ status: "ok", message: "Metrics reset successfully" });
   });

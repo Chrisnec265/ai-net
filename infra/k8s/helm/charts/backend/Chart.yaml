@@ -1,0 +1,7 @@
+apiVersion: v2
+name: ai-net-backend
+description: Helm chart for the ai-net backend service
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+appVersion: "0.1.0"
